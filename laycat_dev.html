@@ -4699,7 +4699,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.01.001';
+const APP_VERSION='2026.12.01.002';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -4854,6 +4854,20 @@ let _bootDataLoaded=false;
    pid → {tries, nextAt, lastErr} */
 const _unloadedProj=new Map();
 const _UNLOADED_BACKOFF=[5000,15000,30000,60000,120000];
+/* 起動時に開いていたページの URL（そのプロジェクトがまだ読み込めていなかったもの）。{hash, at} */
+let _routeAfterLoad=null;
+/* 控えた URL の行き先が読み込めたら、そのページへ戻す（ホームにいるときだけ。10 分を過ぎたら捨てる） */
+function _restoreRouteAfterLoad(){
+  const r=_routeAfterLoad;if(!r)return;
+  if(Date.now()-r.at>10*60*1000||state.currentId!=null){_routeAfterLoad=null;return}
+  const parts=String(r.hash).replace(/^#\/?/,'').split('/').filter(Boolean);
+  let ready=false;
+  if((parts[0]==='n'||parts[0]==='r')&&parts[1])ready=!!getNode(parts[1]);
+  else if(parts[0]==='submit'&&parts[1])ready=(DB.submits||[]).some(s=>s.id===parts[1]);
+  if(!ready)return; /* まだ読み込めていない（別のプロジェクトが先に戻った）→ 控えたまま */
+  _routeAfterLoad=null;
+  if(location.hash!==r.hash)location.hash=r.hash; /* hashchange → applyHash でそのページを開く */
+}
 function _markProjUnloaded(pid,err){
   const cur=_unloadedProj.get(pid)||{tries:0,nextAt:0,lastErr:''};
   cur.lastErr=String((err&&err.message)||err||'');
@@ -4899,7 +4913,7 @@ async function _retryUnloadedProjects(opts){
       else _markProjUnloaded(pid,err);
     }
   }finally{_unloadedRetryBusy=false}
-  if(ok){try{updateFolderStatus()}catch(_){}try{scanMentionsForMe()}catch(_){}try{render();resolveThumbs()}catch(_){}}
+  if(ok){try{updateFolderStatus()}catch(_){}try{scanMentionsForMe()}catch(_){}try{render();resolveThumbs()}catch(_){}try{_restoreRouteAfterLoad()}catch(_){}}
   else if(opts.force){try{render()}catch(_){}}
   return ok;
 }
@@ -4987,7 +5001,7 @@ async function boot(){
       const _grantNames=REG.filter(e=>e&&_unloadedProj.has(e.id)&&storage._pendingGrant.has(e.id)).map(e=>e.name||e.id);
       const _otherNames=_bootFailed.filter(n=>!_grantNames.includes(n));
       const _msgs=[];
-      if(_grantNames.length)_msgs.push('フォルダへのアクセス許可が必要なプロジェクトがあります：'+_grantNames.join('、')+'（ホームのタイルの「フォルダに再接続」から許可してください）');
+      if(_grantNames.length)_msgs.push('フォルダへのアクセス許可が必要なプロジェクトがあります：'+_grantNames.join('、')+'（ホームの「まとめて再接続」から許可してください）');
       if(_otherNames.length)_msgs.push('読み込めなかったプロジェクトがあります：'+_otherNames.join('、')+'（自動で再試行します。ホームの該当タイルからも再試行できます）');
       if(_msgs.length)toast(_msgs.join(' ／ '));
     }catch(_){}},600)}
@@ -5054,6 +5068,7 @@ async function boot(){
     /* タブロック復元：ロックされたタブは「✕ すべて閉じる」で閉じない（個別 ✕ は従来通り閉じられる） */
     if(Array.isArray(_loc.tabLocks))state.tabLocks=new Set(_loc.tabLocks.slice(0,40));
   }
+  const _hashAtBoot=location.hash||'';
   if(!applyHash(true)){
     let restored=false;
     if(_loc&&_loc.id&&getNode(_loc.id)){
@@ -5062,6 +5077,9 @@ async function boot(){
       for(const n of pathOf(_loc.id))state.expanded.add(n.id);
       render();syncHash();resolveThumbs();restored=true;
     }
+    /* 開いていたページ（URL）のプロジェクトがまだ読み込めていない（フォルダの許可待ちなど）ときは、
+       ホームを出しつつ URL を控え、再接続・再試行で読み込めたらそのページに戻す */
+    if(!restored&&_unloadedProj.size&&/^#\/?(n|r|submit)\//.test(_hashAtBoot))_routeAfterLoad={hash:_hashAtBoot,at:Date.now()};
     if(!restored){state.currentId=null;go(null)}
   }else{
     /* ハッシュ経路でも、いま開いたタスクノードがタブに含まれていなければ追加（末尾＝アクティブ扱い） */
@@ -5119,9 +5137,10 @@ function normalizeNodes(){
 }
 function updateFolderStatus(){const cur=(DB&&state&&state.currentId)?getNode(state.currentId):null;const root=cur?rootOf(cur):null;const hasFolder=!!(root&&root.folderName);const needGrant=!!(root&&storage._pendingGrant&&storage._pendingGrant.has(root.id));const fs=$('#folderStatus');fs.classList.toggle('connected',hasFolder&&!needGrant);fs.classList.toggle('warn',(!!root&&!hasFolder)||needGrant);$('#folderName').textContent=needGrant?'⚠ フォルダ再接続が必要（クリック）':storage.folderLabel()}
 /* フォルダ handle はあるが権限未許可のプロジェクトを、ユーザー操作内で再接続してフォルダの最新データを読み直す */
-async function grantProjectAccess(id){
+async function grantProjectAccess(id,opts){
+  const quiet=!!(opts&&opts.quiet); /* まとめて再接続から呼ぶとき：1 件ずつのトースト・再描画をしない */
   const ph=await storage.projRoot(id,true); /* ユーザージェスチャ内で requestPermission */
-  if(!ph){toast('フォルダへのアクセスが許可されませんでした');return false}
+  if(!ph){if(!quiet)toast('フォルダへのアクセスが許可されませんでした');return false}
   let data=await storage.loadProject(id);
   /* 競合コピー（layna (1).project.json 等）があれば統合して復旧 */
   let _absMerged=0;
@@ -5149,9 +5168,37 @@ async function grantProjectAccess(id){
   seedProjBaseline(id);
   if(!_reelsLoaded){if(_prevReelBase===undefined)delete _saveCache.reels[id];else _saveCache.reels[id]=_prevReelBase}
   if(getNode(id)){try{_unloadedProj.delete(id)}catch(_){}}
-  updateFolderStatus();render();resolveThumbs();
-  toast('フォルダに再接続しました'+(_absMerged?'（競合コピー'+_absMerged+'件を統合して復旧）':''));
+  updateFolderStatus();
+  if(!quiet){render();resolveThumbs();toast('フォルダに再接続しました'+(_absMerged?'（競合コピー'+_absMerged+'件を統合して復旧）':''));try{_restoreRouteAfterLoad()}catch(_){}}
+  else if(_absMerged){toast('競合コピー'+_absMerged+'件を統合して復旧しました')}
   return true;
+}
+/* フォルダの許可待ち（再読み込み・開き直しの後に許可が「確認待ち」に戻ったもの）で読み込めていないプロジェクト */
+function _pendingGrantProjects(){
+  try{return REG.filter(e=>e&&e.id&&!getNode(e.id)&&storage._pendingGrant&&storage._pendingGrant.has(e.id))}catch(_){return []}
+}
+/* 許可待ちのプロジェクトをまとめて再接続する（ホームの「まとめて再接続」）。
+   Chrome の確認画面には、以前許可したフォルダがまとめて並ぶ（「毎回許可」を選ぶと以降は聞かれない）ので、
+   1 回のクリックで全部戻ることが多い。確認が 1 件ずつ出る場合、クリックから時間が経つとブラウザが次の確認を
+   出せないことがあるため、残った分はもう一度押してもらう。書き込みはしない（読み込んで保存基準を種付けするだけ）。 */
+let _grantAllBusy=false;
+async function grantAllPendingProjects(){
+  if(_grantAllBusy)return 0;
+  _grantAllBusy=true;
+  let ok=0;
+  try{
+    for(const e of _pendingGrantProjects()){
+      try{await grantProjectAccess(e.id,{quiet:true})}catch(_){}
+      if(getNode(e.id))ok++;
+    }
+  }finally{_grantAllBusy=false}
+  const left=_pendingGrantProjects().length;
+  try{updateFolderStatus();render();resolveThumbs();scanMentionsForMe()}catch(_){}
+  try{_restoreRouteAfterLoad()}catch(_){}
+  if(ok&&!left)toast('フォルダに再接続しました（'+ok+' 件）');
+  else if(ok)toast(ok+' 件を再接続しました。残り '+left+' 件は、もう一度「まとめて再接続」を押してください');
+  else if(left)toast('フォルダへのアクセスが許可されませんでした');
+  return ok;
 }
 
 /* ============================================================
@@ -10914,6 +10961,23 @@ function renderHome(s){
   const newBtn=el('button','btn btn-primary btn-sm','＋ 新規プロジェクト');newBtn.onclick=()=>openProjectModal();hacts.appendChild(newBtn);
   head.appendChild(hacts);
   wrap.appendChild(head);
+  /* フォルダの許可待ちのプロジェクトがあれば、まとめて再接続できる帯を出す（以前は「プロジェクトに接続」から
+     フォルダを 1 件ずつ選び直すしかなく、再読み込みのたびにやり直しになっていた） */
+  const _needGrant=_pendingGrantProjects();
+  if(_needGrant.length){
+    const bar=el('div','grant-bar');
+    bar.style.cssText='display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 16px;padding:10px 14px;border:1px solid var(--amber);border-radius:var(--radius);background:color-mix(in srgb,var(--amber) 10%,transparent)';
+    const txt=el('div');txt.style.cssText='flex:1;min-width:240px;line-height:1.6';
+    const t1=el('div','','⚠ フォルダへのアクセス許可が必要なプロジェクトが '+_needGrant.length+' 件あります：'+_needGrant.map(e=>(e.name&&e.name!=='(loading)')?e.name:e.id).join('、'));
+    t1.style.cssText='font-size:13px;color:var(--text)';
+    const t2=el('div','','ブラウザの確認画面に「毎回許可」（Allow on every visit）が出たら、それを選ぶと次からは聞かれなくなります。');
+    t2.style.cssText='font-size:12px;color:var(--text3)';
+    txt.appendChild(t1);txt.appendChild(t2);bar.appendChild(txt);
+    const gb=el('button','btn btn-primary btn-sm','まとめて再接続');
+    gb.onclick=async()=>{gb.disabled=true;gb.textContent='再接続中…';try{await grantAllPendingProjects()}finally{gb.disabled=false;gb.textContent='まとめて再接続'}};
+    bar.appendChild(gb);
+    wrap.appendChild(bar);
+  }
   const grid=el('div','proj-grid');
   for(const r of roots){
     const card=el('div','proj-card');
