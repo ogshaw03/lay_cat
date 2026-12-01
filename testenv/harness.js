@@ -167,8 +167,14 @@
     this.__testenvFsa = 1; /* IndexedDB に入れても残る印（メソッドは prototype にあるので構造化複製で落ちる） */
     this.__p = path;
   }
-  FakeHandle.prototype.queryPermission = async function () { return 'granted'; };
-  FakeHandle.prototype.requestPermission = async function () { return 'granted'; };
+  /* フォルダ許可の再現：localStorage['__testenv_perm']==='prompt' のとき、ページを開いた直後は「許可待ち」を返す
+     （ブラウザを開き直して、前回「このときだけ許可」だったフォルダの状態）。requestPermission（ユーザー操作）で許可済みになる。 */
+  var _permGranted = {};
+  FakeHandle.prototype.queryPermission = async function () {
+    try { if (localStorage.getItem('__testenv_perm') === 'prompt' && !_permGranted[this.__p]) return 'prompt'; } catch (_) {}
+    return 'granted';
+  };
+  FakeHandle.prototype.requestPermission = async function () { _permGranted[this.__p] = 1; T.mark('requestPermission ' + this.__p); return 'granted'; };
   FakeHandle.prototype.isSameEntry = async function (o) { return !!o && o.kind === this.kind && o.__p === this.__p; };
 
   function FakeDirectoryHandle(path, name) { FakeHandle.call(this, 'directory', path, name); }

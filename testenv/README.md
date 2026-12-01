@@ -85,6 +85,18 @@ R2 プロジェクトは作成時に「Cloudflare R2」を選ぶだけです（�
 await __testenv.faults.set([{area:'nas', op:'read', path:'/status/[^/]+\\.json$', delayMs:3000, delayPhase:'after'}])
 ```
 
+- 失敗させるには `failRate: 1` が必要です（`status` だけでは失敗しません）。
+- R2 の通信は `x-testenv-user` を付けないため、`user` で絞り込むと当たりません（R2 では `user` を省略）。
+
+### フォルダ許可の「確認待ち」を再現
+
+ブラウザの仕様で、再読み込み・開き直しの後はフォルダの許可が「確認待ち」に戻ることがあります。これを再現するには：
+
+```js
+localStorage.setItem('__testenv_perm','prompt')   // 以降、ページを開くたびに許可待ちから始まる（requestPermission で許可）
+localStorage.removeItem('__testenv_perm')         // 元に戻す
+```
+
 ## 検証用ヘルパー（`window.__testenv`）
 
 | 関数 | 内容 |
