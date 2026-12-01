@@ -4699,7 +4699,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.11.26.005';
+const APP_VERSION='2026.12.01.001';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -4981,7 +4981,16 @@ async function boot(){
         try{if(!(e.id in _saveCache.reels))_saveCache.reels[e.id]='[]'}catch(_){}
       }
     }
-    if(_bootFailed.length){setTimeout(()=>{try{toast('読み込めなかったプロジェクトがあります：'+_bootFailed.join('、')+'（自動で再試行します。ホームの該当タイルからも再試行できます）')}catch(_){}},600)}
+    /* フォルダの許可待ち（ブラウザの仕様で、再読み込み・開き直しの後は許可が「確認待ち」に戻ることがある）は
+       自動の再試行では戻らない（許可はユーザー操作が必要）ので、案内を分ける */
+    if(_bootFailed.length){setTimeout(()=>{try{
+      const _grantNames=REG.filter(e=>e&&_unloadedProj.has(e.id)&&storage._pendingGrant.has(e.id)).map(e=>e.name||e.id);
+      const _otherNames=_bootFailed.filter(n=>!_grantNames.includes(n));
+      const _msgs=[];
+      if(_grantNames.length)_msgs.push('フォルダへのアクセス許可が必要なプロジェクトがあります：'+_grantNames.join('、')+'（ホームのタイルの「フォルダに再接続」から許可してください）');
+      if(_otherNames.length)_msgs.push('読み込めなかったプロジェクトがあります：'+_otherNames.join('、')+'（自動で再試行します。ホームの該当タイルからも再試行できます）');
+      if(_msgs.length)toast(_msgs.join(' ／ '));
+    }catch(_){}},600)}
     /* 読み込めなかったプロジェクトの最初の自動再試行（以降は自動取り込みのたびに間隔を空けて再試行） */
     if(_unloadedProj.size){setTimeout(()=>{try{if(!_editingNow())_retryUnloadedProjects()}catch(_){}},5500)}
     _bootDataLoaded=true; /* 読み込み完了（以降の例外ならホーム描画可） */
@@ -5117,18 +5126,29 @@ async function grantProjectAccess(id){
   /* 競合コピー（layna (1).project.json 等）があれば統合して復旧 */
   let _absMerged=0;
   if(data&&Array.isArray(data.nodes)&&!data.enc){try{const _a=await absorbConflictCopies(ph,data);data=_a.data;if(_a.merged)_absMerged=_a.count}catch(_){}}
+  let _reelsLoaded=false;
   /* 解錠済みの暗号化プロジェクトはフォルダから読むとスタブになるため、現在のメモリ内データを保持（上書きしない） */
   if(data&&Array.isArray(data.nodes)&&!(projectIsEncrypted(id)&&projKey(id))){
+    /* リールは DB を書き換える前に読む。書き換えから基準の種付けまでの間に await を挟むと、
+       その間に走った保存が「基準の無い／古い基準のまま中身だけ入れ替わった」プロジェクトを書き出すため */
+    let rls=null;try{rls=await storage.loadReels(id)}catch(_){rls=null}
+    /* ここから基準の種付けまでは await しない */
     const ids=new Set([id,...DB.nodes.filter(n=>rootOfId(n)===id).map(n=>n.id)]);
     DB.nodes=DB.nodes.filter(n=>!ids.has(n.id));
     DB.submits=(DB.submits||[]).filter(s=>s.projectId!==id);
     for(const n of data.nodes)if(!DB.nodes.some(x=>x.id===n.id))DB.nodes.push(n);
     if(Array.isArray(data.submits))for(const s of data.submits)if(!DB.submits.some(x=>x.id===s.id))DB.submits.push(s);
-    const rls=await storage.loadReels(id);
-    if(Array.isArray(rls)){DB.reels=(DB.reels||[]).filter(r=>(r.projectId||reelProjectId(r))!==id);for(const r of rls)DB.reels.push(r)}
+    if(Array.isArray(rls)){DB.reels=(DB.reels||[]).filter(r=>(r.projectId||reelProjectId(r))!==id);for(const r of rls)DB.reels.push(r);_reelsLoaded=true}
     normalizeNodes();
   }
-  seedProjBaseline(id);delete _saveCache.reels[id]; /* 再読込した内容を baseline に（初回保存の丸ごと上書きを防ぐ） */
+  /* 再読込した内容を baseline に（初回保存の丸ごと上書きを防ぐ）。リールの基準は、今 reels.json を読めたときだけ
+     その内容で種付けし、読めなかったときは元の基準のまま（手元の未保存の変更は次の保存で 3-way で書く）。
+     （以前はリールの基準を消していたため、再接続後の最初の保存で reels.json を手元の内容で丸ごと書き直し、
+      その間に他の人が更新したリールを古い内容に戻し得た） */
+  const _prevReelBase=_saveCache.reels[id];
+  seedProjBaseline(id);
+  if(!_reelsLoaded){if(_prevReelBase===undefined)delete _saveCache.reels[id];else _saveCache.reels[id]=_prevReelBase}
+  if(getNode(id)){try{_unloadedProj.delete(id)}catch(_){}}
   updateFolderStatus();render();resolveThumbs();
   toast('フォルダに再接続しました'+(_absMerged?'（競合コピー'+_absMerged+'件を統合して復旧）':''));
   return true;
