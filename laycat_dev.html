@@ -4699,7 +4699,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.01.002';
+const APP_VERSION='2026.12.02.001';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -12525,6 +12525,12 @@ function buildVPlayer(media,vid){
 
 /* アノテーション付きフレームのスクリーンショット生成（キャッシュ＋直列キュー） */
 const shotCache=new Map();let shotQueue=Promise.resolve();
+/* ノートに残したトレペ（白レイヤー、0〜100）を描く。0・未設定なら何もしない */
+function _paintNoteTrace(ctx,W,H,trace){
+  const a=Math.max(0,Math.min(100,parseInt(trace)||0))/100;
+  if(!(a>0))return;
+  ctx.save();ctx.globalAlpha=a;ctx.fillStyle='#fff';ctx.fillRect(0,0,W,H);ctx.restore();
+}
 function annotShotInto(cv,shot,n){
   const key=shot.fileRef+'|'+(n.time||'')+'|'+(n.frame||0);
   const paint=du=>{if(!du)return;const img=new Image();img.onload=()=>{cv.width=img.width;cv.height=img.height;cv.getContext('2d').drawImage(img,0,0)};img.src=du};
@@ -12542,6 +12548,7 @@ function annotShotInto(cv,shot,n){
           const W=360,H=Math.max(2,Math.round(W*vd.videoHeight/vd.videoWidth));
           const c=document.createElement('canvas');c.width=W;c.height=H;
           const ctx=c.getContext('2d');ctx.drawImage(vd,0,0,W,H);
+          _paintNoteTrace(ctx,W,H,n.trace); /* 送信時のトレペ（白レイヤー）を線の下に敷く */
           if(n.drawing)paintStrokeList(ctx,W,H,n.drawing,1);
           res(c.toDataURL('image/jpeg',0.72));
         }catch(_){res(null)}
@@ -12559,7 +12566,7 @@ function annotShotInto(cv,shot,n){
    ・画像は動画のようにフレーム再現できない（EXR は特にレイヤー切替中の状態を後から再現不可）ので
      送信の瞬間に「見えていたもの」をスクショとしてノートに焼き込む。
    ・生成した dataURL はサイズを抑えるため長辺 720px までにリサイズする。 */
-async function annotImageShotFromImg(imgEl,drawing,maxSide){
+async function annotImageShotFromImg(imgEl,drawing,maxSide,trace){
   maxSide=maxSide||720;
   return new Promise(res=>{
     try{
@@ -12574,6 +12581,7 @@ async function annotImageShotFromImg(imgEl,drawing,maxSide){
           const W=Math.max(2,Math.round(iw*scale)),H=Math.max(2,Math.round(ih*scale));
           const c=document.createElement('canvas');c.width=W;c.height=H;
           const ctx=c.getContext('2d');ctx.drawImage(im,0,0,W,H);
+          _paintNoteTrace(ctx,W,H,trace); /* 送信時のトレペ（白レイヤー）を線の下に敷く */
           if(drawing&&drawing.length)paintStrokeList(ctx,W,H,drawing,1);
           res(c.toDataURL('image/jpeg',0.72));
         }catch(_){res(null)}
@@ -12809,6 +12817,10 @@ function buildFrameNotes(pending,opts){
     }
     target.attachImg=attachImg;
   }
+  /* 送信時のトレペ（白レイヤー）の濃さ（0〜100）を、描画を含むノートに残す。コメント欄のサムネで
+     描いたときと同じ見た目（白レイヤーの上に線）にするため。0 のときは付けない（従来どおり） */
+  const _tr=Math.max(0,Math.min(100,parseInt(opts.trace)||0));
+  if(_tr>0)for(const n of notes)if(n.drawing&&n.drawing.length)n.trace=_tr;
   for(const n of notes)if(!n.id)n.id=newId('nt'); /* #2: 新規noteに安定IDを付与（マージはid優先→内容キーでフォールバック。既存のid無しデータは従来どおり内容キーで突合されるため、ランダムidの後埋めはしない） */
   return notes;
 }
@@ -18863,7 +18875,7 @@ function openReview(nodeId,versionId,opts){
     const cf=isVideo?dispFrame():null;
     const mine=isVideo?pending.filter(p=>(p.f!=null?p.f:cf)===cf):pending;
     const rest=isVideo?pending.filter(p=>(p.f!=null?p.f:cf)!==cf):[];
-    const notes=buildFrameNotes(mine,{text:ta.value,curFrame:cf,dur:parseInt(durSel.value)||1,isVideo,mentions:ta._mentions,root:rootOf(node),attachImg:fbAttach.attached()});
+    const notes=buildFrameNotes(mine,{text:ta.value,curFrame:cf,dur:parseInt(durSel.value)||1,isVideo,mentions:ta._mentions,root:rootOf(node),attachImg:fbAttach.attached(),trace:traceOp});
     if(!notes.length){
       if(!auto&&isVideo&&pending.length)toast('このフレームに送信する内容がありません。他フレームの未送信は、そのフレームを表示して送信してください。');
       return;
@@ -18878,7 +18890,7 @@ function openReview(nodeId,versionId,opts){
     if(!isVideo){
       for(const n of notes){
         if(n.drawing&&n.drawing.length){
-          const shotDU=await annotImageShotFromImg(media,n.drawing);
+          const shotDU=await annotImageShotFromImg(media,n.drawing,null,n.trace);
           if(shotDU)n.imgShot=shotDU;
           break; /* 画像タイプは 1 ビュー、drawing は 1 ノートに集約されるはず */
         }
@@ -18898,7 +18910,7 @@ function openReview(nodeId,versionId,opts){
     /* v.004：消しゴム等で送信済み drawing を編集した committedDirty をここで flush（送信ボタンと統一）。 */
     try{flushCommitted()}catch(_){}
     if(pending.length||ta.value.trim()||fbAttach.attached()){ /* v.042：添付画像だけでも submit を通す */
-      const notes=buildFrameNotes(pending,{text:ta.value,curFrame:isVideo?dispFrame():null,dur:parseInt(durSel.value)||1,isVideo,mentions:ta._mentions,root:rootOf(node),attachImg:fbAttach.attached()});
+      const notes=buildFrameNotes(pending,{text:ta.value,curFrame:isVideo?dispFrame():null,dur:parseInt(durSel.value)||1,isVideo,mentions:ta._mentions,root:rootOf(node),attachImg:fbAttach.attached(),trace:traceOp});
       for(const n of notes){n._draft=true;if(n.drawing&&n.drawing.length&&!(n.text&&String(n.text).trim()))n.noShot=true;}
       /* #12：await の前に中身を取り出して入力・pending を空にする */
       drafts.push(...notes);pending=[];stroke=null;headActive=null;redoStack=[];ta.value='';ta._mentions=[];fbAttach.clear();
@@ -18907,7 +18919,7 @@ function openReview(nodeId,versionId,opts){
       if(!isVideo){
         for(const n of notes){
           if(n.drawing&&n.drawing.length){
-            const shotDU=await annotImageShotFromImg(media,n.drawing);
+            const shotDU=await annotImageShotFromImg(media,n.drawing,null,n.trace);
             if(shotDU)n.imgShot=shotDU;
             break;
           }
@@ -18973,10 +18985,12 @@ function openReview(nodeId,versionId,opts){
             n.mentions=(n.mentions||[]).concat(nd.mentions);
           }
           if(nd.attachImg)n.attachImg=nd.attachImg;
+          /* 書き足した線のトレペ（白レイヤー）の濃さ：濃いほうを残す（サムネ・画像スクショに反映） */
+          if(nd.trace)n.trace=Math.max(parseInt(n.trace)||0,parseInt(nd.trace)||0);
           /* 画像モード：imgShot を再焼き込み */
           if(!isVideo){
             try{
-              const shotDU=await annotImageShotFromImg(media,n.drawing);
+              const shotDU=await annotImageShotFromImg(media,n.drawing,null,n.trace);
               if(shotDU)n.imgShot=shotDU;
             }catch(_){}
           }
@@ -22557,7 +22571,7 @@ function openReel(){
   function buildNotes(c,curFrame){
     const vv=vOf(c);if(!vv)return [];
     const nd=c&&c.nodeId?getNode(c.nodeId):null;
-    return buildFrameNotes(c.pending||[],{text:c.commentDraft||'',curFrame,dur:parseInt(durS.value)||1,isVideo:true,root:nd?rootOf(nd):curRoot(),mentions:c._mentions||[]});
+    return buildFrameNotes(c.pending||[],{text:c.commentDraft||'',curFrame,dur:parseInt(durS.value)||1,isVideo:true,root:nd?rootOf(nd):curRoot(),mentions:c._mentions||[],trace:rTraceOp});
   }
   /* 記入：現在クリップの pending＋コメントを下書き(c.drafts)へ。まだレビューには反映しない */
   function reelRecord(c,curFrame,noShot){
@@ -22741,7 +22755,10 @@ function openReel(){
     const byF=new Map();for(const p of cur){if(!byF.has(p.f))byF.set(p.f,[]);byF.get(p.f).push(p)}
     const newNotes=[...byF.keys()].sort((a,b)=>a-b).map(fr=>{
       const items=byF.get(fr);
-      return {id:_newNid(),author:who,time:now,frame:fr,dur:Math.max(1,...items.map(p=>parseInt(p.dur)||pdur)),drawing:items.map(cloneDrawItem)};
+      const nn={id:_newNid(),author:who,time:now,frame:fr,dur:Math.max(1,...items.map(p=>parseInt(p.dur)||pdur)),drawing:items.map(cloneDrawItem)};
+      /* 送信時のトレペ（白レイヤー）の濃さを残す（コメント欄のサムネで描いたときと同じ見た目にする）。0 なら付けない */
+      const _tr=Math.max(0,Math.min(100,parseInt(rTraceOp)||0));if(_tr>0)nn.trace=_tr;
+      return nn;
     });
     /* コメント・メンション・添付は「現在フレームのノート」、無ければ現在フレームに最も近い（最後の）描画ノートに付ける。
        描画が無ければ従来どおり現在フレームのコメント単独ノートを作る。 */
@@ -22784,6 +22801,8 @@ function openReel(){
             n.mentions=(n.mentions||[]).concat(newN.mentions);
           }
           if(newN.attachImg)n.attachImg=newN.attachImg; /* ここに来るのは既存ノートに添付が無い場合だけ */
+          /* 書き足した線のトレペ（白レイヤー）の濃さ：濃いほうを残す（コメント欄のサムネに反映） */
+          if(newN.trace)n.trace=Math.max(parseInt(n.trace)||0,parseInt(newN.trace)||0);
           /* annotShotInto のサムネキャッシュを無効化（fileRef|time|frame キー）。
              無効化しないとコメント欄に merge 前 drawing のサムネが残って「反映されない」ように見える。 */
           n.edited=true;
