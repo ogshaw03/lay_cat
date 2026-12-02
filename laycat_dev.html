@@ -4699,7 +4699,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.02.003';
+const APP_VERSION='2026.12.02.004';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -17864,8 +17864,8 @@ function openReview(nodeId,versionId,opts){
   /* レイヤー削除：当該レイヤーの描画を除去し上位レイヤーを繰り下げる。
      未保存（pending / ストローク / 下書き / redo）だけでなく保存済み（v.review.notes）も対象にしないと、
      保存済みの上位レイヤーが番号据え置きのまま可視ビットとズレて“孤児レイヤー”になるため、全対象で一貫して処理する。 */
-  function deleteLayer(i){
-    if(!confirm('レイヤー L'+i+' を削除しますか？（このレイヤーの描画が削除されます。保存済みの描画も対象です）'))return;
+  async function deleteLayer(i){
+    if(!confirm('レイヤー L'+i+' を削除しますか？（このレイヤーの描画が削除されます。保存済みの描画も対象です。元に戻せません）'))return;
     const shift=arr=>{for(const s of arr){const L=s.layer||1;if(L>i)s.layer=L-1}};
     pending=pending.filter(p=>(p.layer||1)!==i);shift(pending);
     redoStack=redoStack.filter(p=>(p.layer||1)!==i);shift(redoStack);
@@ -17886,10 +17886,20 @@ function openReview(nodeId,versionId,opts){
     /* #3：描画が空になったノートの掃除は「今回編集したノート」だけ。添付画像（attachImg）や
        画像スクショ（imgShot）を持つノートはコメントとして残す（添付画像だけのコメントが消えないように） */
     if(committed)v.review.notes=v.review.notes.filter(n=>!touched.has(n)||n.kind||(n.text&&String(n.text).trim())||(n.drawing&&n.drawing.length)||n.attachImg||n.imgShot);
+    /* 線を減らしたコメントのサムネを作り直す（以前は古いサムネのキャッシュが残り、削除した線が表示され続けていた）。
+       画像版は送信時に焼き込んだスクショ（imgShot）も描き直す（書き足し送信と同じく今の表示を使う） */
+    for(const n of touched){
+      try{shotCache.delete(v.file+'|'+(n.time||'')+'|'+(n.frame||0))}catch(_){}
+      if(!isVideo&&n.imgShot&&v.review.notes.includes(n)){try{const du=await annotImageShotFromImg(media,n.drawing||[],null,n.trace);if(du)n.imgShot=du}catch(_){}}
+    }
     layerVis.splice(i-1,1);layerVis.push(true);
     if(layerCount>1)layerCount--;
     if(activeLayer>layerCount)activeLayer=layerCount;if(activeLayer<1)activeLayer=1;
-    buildLayerPanel();drawAll();drawTimeline();updSubmit();
+    /* 「元に戻す」の履歴をここで区切る。以前は削除が履歴に入らず、直後の Ctrl+Z で削除前の古い番号の状態に戻り、
+       削除していない線が消えて削除した線が戻っていた（番号の付け替えと可視状態は戻らない）ため */
+    try{annoAfterEdit()}catch(_){}
+    _resetHist();
+    buildLayerPanel();drawAll();drawTimeline();updSubmit();try{renderNotes()}catch(_){}
     if(committed){persist();try{renderBody();resolveThumbs()}catch(_){}}
   }
   function updateLayerPanel(){
@@ -18845,6 +18855,8 @@ function openReview(nodeId,versionId,opts){
   }
   canvas.onpointerdown=e=>{
     if(e.button!==0||spaceDown)return; // 中/右ボタン・画面操作(Space系)中は描画せず、パン/ズーム/回転に譲る
+    /* 非表示のレイヤーを選んだまま描く・消す・選ぶと、見えない線を描いたり消したりしてしまうので、表示に戻して知らせる */
+    if(tool&&!layerVis[activeLayer-1]){layerVis[activeLayer-1]=true;drawAll();try{toast('非表示だったレイヤー L'+activeLayer+' を表示に戻しました')}catch(_){}}
     if(tool==='draw'){canvas.setPointerCapture(e.pointerId);const p0=pt(e);{const pr=samplePressure(e);if(pr!=null)p0.push(pr)}stroke={color:colorIn.value,points:[p0],f:dispFrame(),layer:activeLayer,w:brushW/canvas.width}}
     else if(tool==='erase'){canvas.setPointerCapture(e.pointerId);erasing=true;eraseAt(e)}
     else if(tool==='head'){headPointerDown(e)}
@@ -21528,7 +21540,7 @@ function openReel(){
   }
   /* レイヤー削除（アノテ窓 deleteLayer と同構造）。pending / stroke / v.review.notes[*].drawing の layer 番号を shift。 */
   function reelDeleteLayer(i){
-    if(!reelWin.confirm('レイヤー L'+i+' を削除しますか？（このレイヤーの描画が削除されます。保存済みの描画も対象です）'))return;
+    if(!reelWin.confirm('レイヤー L'+i+' を削除しますか？（このレイヤーの描画が削除されます。保存済みの描画も対象です。元に戻せません）'))return;
     const shift=arr=>{for(const s of arr){const L=s.layer||1;if(L>i)s.layer=L-1}};
     const kept=RV.pending.filter(p=>(p.layer||1)!==i);shift(kept);
     RV.pending.splice(0,RV.pending.length,...kept);
@@ -21536,21 +21548,29 @@ function openReel(){
     /* 保存済み（v.review.notes）の描画も同様に。reel_emb_ 系は同期で再構築されるが安全のため一緒に。 */
     const c=reelUI.clips[reelUI.cur];const vv=c?vOf(c):null;
     let committed=false;
+    const touched=new Set(); /* この操作で線を減らしたノート（掃除・サムネ作り直しの対象） */
     if(vv){
       for(const n of vv.review.notes){
         if(!n.drawing||!n.drawing.length)continue;
         const before=n.drawing.length;
         n.drawing=n.drawing.filter(s=>(s.layer||1)!==i);
         let shifted=false;for(const s of n.drawing){const L=s.layer||1;if(L>i){s.layer=L-1;shifted=true}}
+        if(n.drawing.length!==before)touched.add(n);
         if(n.drawing.length!==before||shifted)committed=true;
       }
-      /* 【全解析修正】添付画像だけのコメント（attachImg / imgShot）を消さない（アノテ窓側と同じ条件にそろえる） */
-      if(committed)vv.review.notes=vv.review.notes.filter(n=>n.kind||(n.text&&String(n.text).trim())||(n.drawing&&n.drawing.length)||n.attachImg||n.imgShot);
+      /* 【全解析修正】添付画像だけのコメント（attachImg / imgShot）を消さない。
+         掃除するのは今回線を減らしたノートだけ（アノテ窓側と同じ条件。関係ないノートまで消さないように） */
+      if(committed)vv.review.notes=vv.review.notes.filter(n=>!touched.has(n)||n.kind||(n.text&&String(n.text).trim())||(n.drawing&&n.drawing.length)||n.attachImg||n.imgShot);
+      /* 線を減らしたコメントのサムネのキャッシュを捨てる（削除した線が表示され続けないように） */
+      for(const n of touched){try{if(typeof shotCache!=='undefined')shotCache.delete(vv.file+'|'+(n.time||'')+'|'+(n.frame||0))}catch(_){}}
     }
     RV.layerVis.splice(i-1,1);RV.layerVis.push(true);
     if(RV.layerCount>1)RV.layerCount--;
     if(RV.activeLayer>RV.layerCount)RV.activeLayer=RV.layerCount;if(RV.activeLayer<1)RV.activeLayer=1;
-    buildLayerPanel();drawAnno();drawFTL();updUnsent();_pushHistR();
+    /* 「元に戻す」の履歴をここで区切る（以前は削除後の Ctrl+Z で削除前の古い番号の pending に戻り、
+       削除していない線が消えて削除した線が戻っていた） */
+    RV.hist=[];RV.histIdx=-1;
+    buildLayerPanel();drawAnno();drawFTL();updUnsent();_pushHistR();try{reelNotes()}catch(_){}
     /* 同期＋persist */
     try{reelAfterEdit(c)}catch(_){}
     if(committed)scheduleReelPersist();
@@ -22620,6 +22640,8 @@ function openReel(){
   anno.onpointerdown=e=>{
     if(!RV.tool)return; /* ツール未選択なら何もしない（保険） */
     if(e.button!==0)return; /* 左ボタンのみ（右クリックは stage 側の pie menu / パンに譲る） */
+    /* 非表示のレイヤーを選んだまま描く・消す・選ぶと、見えない線を描いたり消したりしてしまうので、表示に戻して知らせる */
+    if(!RV.layerVis[RV.activeLayer-1]){RV.layerVis[RV.activeLayer-1]=true;drawAnno();try{toastIn(d,'非表示だったレイヤー L'+RV.activeLayer+' を表示に戻しました')}catch(_){}}
     if(RV.tool==='draw'){anno.setPointerCapture(e.pointerId);const p0=ptA(e);{const pr=samplePressure(e);if(pr!=null)p0.push(pr)}RV.stroke={color:colorI.value,points:[p0],f:dispF(),layer:RV.activeLayer,w:RV.brushW/anno.width}}
     else if(RV.tool==='erase'){anno.setPointerCapture(e.pointerId);RV.erasing=true;eraseR(e)}
     else if(RV.tool==='head'){reelHeadDown(e)}
