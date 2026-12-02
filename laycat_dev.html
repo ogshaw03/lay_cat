@@ -4699,7 +4699,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.02.002';
+const APP_VERSION='2026.12.02.003';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -11237,6 +11237,82 @@ function enhanceCommentInput(iw,ta,opts){
   sched();
   return {fit};
 }
+/* 構図・左右対称の確認用グリッド（アノテ窓・REEL 共通）。画面に重ねて見るだけで、アノテ・サムネ・書き出しには入らない。
+   種類は重ねて表示できる。ON/OFF と種類は端末ごとに覚える（localStorage、失敗しても動く）。 */
+const GRID_MODES=[['center','中心線（左右対称）'],['thirds','三分割'],['diag','対角線'],['grid4','方眼 4×4']];
+function _gridPrefLoad(){
+  try{const j=JSON.parse(localStorage.getItem('laycat.grid')||'null');if(j&&Array.isArray(j.modes))return {on:!!j.on,modes:j.modes.filter(m=>GRID_MODES.some(x=>x[0]===m))}}catch(_){}
+  return {on:false,modes:['center','thirds']};
+}
+function _gridPrefSave(p){try{localStorage.setItem('laycat.grid',JSON.stringify({on:!!p.on,modes:p.modes}))}catch(_){}}
+/* opts.btnClass：ボタンのクラス／opts.onClass：ON のときに付けるクラス（アノテ窓 'active'・REEL 'on'）
+   返り値：{svg（メディアに重ねる層）, control（ツールバーに置くボタン）, place(left,top,width,height)} */
+function makeGridOverlay(doc,opts){
+  opts=opts||{};
+  const NS='http://www.w3.org/2000/svg';
+  const pref=_gridPrefLoad();
+  /* 0〜1000 の座標で描き、メディアの表示域に引き伸ばす（線の太さは拡大しても一定） */
+  const svg=doc.createElementNS(NS,'svg');
+  svg.setAttribute('viewBox','0 0 1000 1000');svg.setAttribute('preserveAspectRatio','none');
+  svg.style.cssText='position:absolute;left:0;top:0;width:0;height:0;z-index:4;pointer-events:none;display:none;overflow:visible';
+  const render=()=>{
+    while(svg.firstChild)svg.removeChild(svg.firstChild);
+    const on=pref.on&&pref.modes.length>0;svg.style.display=on?'':'none';
+    if(!on)return;
+    const has=m=>pref.modes.includes(m);
+    const L=[]; /* [x1,y1,x2,y2,色,太さ] */
+    const hv=(v,c,w)=>{L.push([v,0,v,1000,c,w]);L.push([0,v,1000,v,c,w])};
+    if(has('grid4'))for(const v of [250,500,750])hv(v,'rgba(255,255,255,.45)',1);
+    if(has('thirds'))for(const v of [1000/3,2000/3])hv(v,'rgba(255,255,255,.9)',1);
+    if(has('diag')){L.push([0,0,1000,1000,'rgba(255,214,102,.9)',1]);L.push([1000,0,0,1000,'rgba(255,214,102,.9)',1])}
+    if(has('center'))hv(500,'rgba(92,199,239,1)',1.5);
+    /* 先に暗い縁を全部、その上に色線（交点で縁が色線を切らないように） */
+    for(const pass of [0,1])for(const [x1,y1,x2,y2,c,w] of L){
+      const l=doc.createElementNS(NS,'line');
+      l.setAttribute('x1',x1);l.setAttribute('y1',y1);l.setAttribute('x2',x2);l.setAttribute('y2',y2);
+      l.setAttribute('stroke',pass?c:'rgba(0,0,0,.45)');l.setAttribute('stroke-width',pass?w:w+2);
+      l.setAttribute('vector-effect','non-scaling-stroke');svg.appendChild(l);
+    }
+  };
+  /* ボタン（ON/OFF）＋種類メニュー（▾） */
+  const onCls=opts.onClass||'on';
+  const control=doc.createElement('div');control.style.cssText='position:relative;display:inline-flex;align-items:stretch;flex-shrink:0';
+  const btn=doc.createElement('button');btn.className=opts.btnClass||'btn';btn.textContent='▦ グリッド';
+  btn.title='グリッドの表示／非表示（構図・左右対称の確認用。アノテには入りません）';
+  btn.style.borderTopRightRadius='0';btn.style.borderBottomRightRadius='0';
+  const dd=doc.createElement('button');dd.className=opts.btnClass||'btn';dd.textContent='▾';dd.title='グリッドの種類';
+  dd.style.borderTopLeftRadius='0';dd.style.borderBottomLeftRadius='0';dd.style.borderLeftWidth='0';dd.style.paddingLeft='6px';dd.style.paddingRight='6px';
+  const menu=doc.createElement('div');
+  menu.style.cssText='position:absolute;top:100%;left:0;margin-top:6px;background:#1c1c22;border:1px solid #2a2a32;border-radius:6px;padding:4px;z-index:1000;display:none;flex-direction:column;gap:2px;min-width:170px;box-shadow:0 6px 18px rgba(0,0,0,.4)';
+  const items=GRID_MODES.map(([k,lab])=>{
+    const it=doc.createElement('div');
+    it.style.cssText='display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:4px;cursor:pointer;font-size:12px;color:#e8e8ec;white-space:nowrap;user-select:none';
+    const ck=doc.createElement('span');ck.style.cssText='width:14px;text-align:center;color:#5cc7ef';
+    const tx=doc.createElement('span');tx.textContent=lab;
+    it.appendChild(ck);it.appendChild(tx);
+    it.onmouseenter=()=>{it.style.background='rgba(255,255,255,.07)'};it.onmouseleave=()=>{it.style.background=''};
+    it.onmousedown=e=>{e.preventDefault();e.stopPropagation();
+      const i=pref.modes.indexOf(k);if(i>=0)pref.modes.splice(i,1);else pref.modes.push(k);
+      pref.on=pref.modes.length>0; /* 種類を選んだら表示する／全部外したら非表示 */
+      _gridPrefSave(pref);render();sync()};
+    menu.appendChild(it);return {k,ck};
+  });
+  const sync=()=>{
+    btn.classList.toggle(onCls,pref.on&&pref.modes.length>0);
+    for(const {k,ck} of items)ck.textContent=pref.modes.includes(k)?'✓':'';
+  };
+  let _outside=null;
+  const closeMenu=()=>{menu.style.display='none';if(_outside){doc.removeEventListener('pointerdown',_outside,true);_outside=null}};
+  dd.onclick=e=>{e.stopPropagation();
+    if(menu.style.display!=='none'){closeMenu();return}
+    menu.style.display='flex';
+    _outside=ev=>{if(!control.contains(ev.target))closeMenu()};doc.addEventListener('pointerdown',_outside,true)};
+  btn.onclick=()=>{if(!pref.modes.length)pref.modes=['center','thirds'];pref.on=!pref.on;_gridPrefSave(pref);render();sync()};
+  control.appendChild(btn);control.appendChild(dd);control.appendChild(menu);
+  const place=(left,top,w,h)=>{svg.style.left=left;svg.style.top=top;svg.style.width=w;svg.style.height=h};
+  render();sync();
+  return {svg,control,place};
+}
 function attachImagePasteToInput(container,ta,sendBtn,opts){
   opts=opts||{};const maxSide=opts.maxSide||800;
   const fi=document.createElement('input');fi.type='file';fi.accept='image/*';fi.style.display='none';
@@ -17110,6 +17186,8 @@ function openReview(nodeId,versionId,opts){
   rotEl.appendChild(zoomEl);
   zoomEl.appendChild(media);
   const trace=el('div','fb-trace');zoomEl.appendChild(trace); // トラッキングペーパー（白レイヤー）
+  /* 構図・左右対称の確認用グリッド（トレペの上・描画の下。ズーム/パン/回転/反転に追従。アノテには入らない） */
+  const gridOv=makeGridOverlay(document,{btnClass:'btn btn-ghost btn-sm tool',onClass:'active'});zoomEl.appendChild(gridOv.svg);
   const canvas=el('canvas','fb-canvas');canvas.style.pointerEvents='none';zoomEl.appendChild(canvas);
   /* 画面操作ヒント（右下）。クリスタ準拠のパン/ズーム/回転。ヘッダのクリックで開閉（状態を記憶） */
   const help=el('div','fb-help');
@@ -17341,7 +17419,7 @@ function openReview(nodeId,versionId,opts){
   tbTop.style.borderTop='none';tbTop.style.borderBottom='1px solid var(--edge)';
   tbTop.appendChild(penBtn);tbTop.appendChild(eraserBtn);tbTop.appendChild(sizeSel);tbTop.appendChild(presBtn);tbTop.appendChild(shapeWrap);tbTop.appendChild(lassoWrap);tbTop.appendChild(headBtn);tbTop.appendChild(mannBtn);tbTop.appendChild(clrRow);tbTop.appendChild(colorIn);
   if(isVideo){tbTop.appendChild(durSel);tbTop.appendChild(ghostBtn)}
-  tbTop.appendChild(eyeBtn);tbTop.appendChild(traceBtn);tbTop.appendChild(layBtn);tbTop.appendChild(undoBtn);tbTop.appendChild(redoBtn);tbTop.appendChild(clearBtn);
+  tbTop.appendChild(eyeBtn);tbTop.appendChild(traceBtn);tbTop.appendChild(gridOv.control);tbTop.appendChild(layBtn);tbTop.appendChild(undoBtn);tbTop.appendChild(redoBtn);tbTop.appendChild(clearBtn);
   stage.insertBefore(tbTop,mediaRow);
   /* 再生・ズーム系は下側 */
   if(isPlayable){ctr.appendChild(playBtn);ctr.appendChild(prevBtn);ctr.appendChild(nextBtn);ctr.appendChild(loopBtn);if(isVideo){ctr.appendChild(muteBtn);ctr.appendChild(volIn)}ctr.appendChild(inBtn);ctr.appendChild(outBtn);ctr.appendChild(rangeClrBtn);ctr.appendChild(frameLab);ctr.appendChild(fpsSel)}
@@ -17742,6 +17820,7 @@ function openReview(nodeId,versionId,opts){
     canvas.style.top=Math.round((r.height-ch)/2)+'px';
     trace.style.left=canvas.style.left;trace.style.top=canvas.style.top;
     trace.style.width=cw+'px';trace.style.height=ch+'px';
+    gridOv.place(canvas.style.left,canvas.style.top,cw+'px',ch+'px');
     if(isPlayable){const tw=tlWrap.clientWidth-24;if(tw>0){tl.width=tw;tl.height=46}}
     drawAll();drawTimeline();
   }
@@ -21096,6 +21175,8 @@ function openReel(){
   const idleVid=mkVid();idleVid.style.opacity='1'; /* クリップ未読込時の待機要素 */
   let video=idleVid;
   const trace=ce(d,'div','rtrace');ztrans.appendChild(trace); // トラッキングペーパー（白レイヤー）
+  /* 構図・左右対称の確認用グリッド（トレペの上・描画の下。ズーム/パン/反転に追従。アノテには入らない） */
+  const gridOv=makeGridOverlay(d,{btnClass:'btn',onClass:'on'});ztrans.appendChild(gridOv.svg);
   /* クリップ切替時の黒フレーム点滅を防ぐ橋渡し用キャンバス（直前フレームを保持） */
   const bridge=ce(d,'canvas');bridge.style.cssText='position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:3;display:none;pointer-events:none';flipEl.appendChild(bridge); /* flipEl 内に置いて動画と一緒に反転させる */
   const hideBridge=()=>{bridge.style.display='none'};
@@ -21258,7 +21339,7 @@ function openReel(){
   const fbarTop=ce(d,'div','ctr');fbarTop.style.cssText='border-top:none;border-bottom:1px solid;border-image:linear-gradient(135deg,#5cc7ef,#7a5cff) 1';
   /* 統合 sizeS は brushS/eraseS の代わりに 1 つだけ配置（アノテ窓と同じ配置） */
   /* アノテ窓と同順（pen,erase,size,pres,shape,lasso,head,mann,color,dur,ghost,eye,trace,layer,undo,redo,clear） */
-  [drawB,eraseB,sizeS,presB,shapeWrap,lassoWrap,headB,mannB,clrs,colorI,durS,ghostB,eyeB,traceB,layB,undoB,redoB,clrB].forEach(x=>fbarTop.appendChild(x));
+  [drawB,eraseB,sizeS,presB,shapeWrap,lassoWrap,headB,mannB,clrs,colorI,durS,ghostB,eyeB,traceB,gridOv.control,layB,undoB,redoB,clrB].forEach(x=>fbarTop.appendChild(x));
   maincol.insertBefore(fbarTop,stage);
   [pF,nF,fLab,fpsS,ziBtn,zoBtn,zoomLab,zrBtn,handB,flipB,inB,outB,rangeClrB].forEach(x=>fbar.appendChild(x));
   /* 画面操作ヒント（右寄せ・2行2列）。REELはズーム＝ホイール/ボタン、パン＝「トラック」＋ドラッグ、回転なし */
@@ -21644,6 +21725,7 @@ function openReel(){
     anno.width=cw;anno.height=ch;
     anno.style.left=Math.round((r.width-cw)/2)+'px';anno.style.top=Math.round((r.height-ch)/2)+'px';
     trace.style.left=anno.style.left;trace.style.top=anno.style.top;trace.style.width=cw+'px';trace.style.height=ch+'px';
+    gridOv.place(anno.style.left,anno.style.top,cw+'px',ch+'px');
     drawAnno();drawFTL();
   }
   /* ウィンドウを小さくしすぎると動画やパネルがつぶれるので最小サイズを維持する */
