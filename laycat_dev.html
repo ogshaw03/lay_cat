@@ -4699,7 +4699,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.02.001';
+const APP_VERSION='2026.12.02.002';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -11175,6 +11175,68 @@ function shotCommentInput(cur){
    - textarea にペーストイベントを付け、クリップボードの image/* を取り込む。
    - 添付画像は最大辺 opts.maxSide（既定 800px）にリサイズして dataURL 化、`ta._attachImg` に格納。
    - 返り値：{attached, clear}。送信側は attached() で dataURL を取り、note.attachImg として保存後 clear()。 */
+/* コメント入力欄（アノテ窓・REEL 共通）の高さの扱い。
+   以前は高さが最大 140px で、何行書いても 3 行ほどしか見えず小さな枠の中でスクロールし、
+   大きさを変えるつまみも右下にあって「下へドラッグすると上に伸びる」逆の動きだった。
+   ・上の縁をドラッグして上に伸ばせる（下へドラッグで縮む。ダブルクリックで元の高さ）。高さは端末ごとに覚える
+   ・入力に合わせて上に広がる（パネルの 40% まで。それ以上は中でスクロール）。送信して空になれば元の高さ
+   ・入力欄の端までスクロールしても、上のコメント一覧を巻き込まない
+   ・横の「＋」「送信」ボタンは今の高さのまま下に寄せる（入力欄だけが伸びる） */
+function enhanceCommentInput(iw,ta,opts){
+  opts=opts||{};
+  const doc=iw.ownerDocument||document;const win=doc.defaultView||window;
+  const KEY='laycat.cmtInputH.'+(opts.key||'fb');
+  const MIN=44;
+  let base=0;try{base=parseInt(localStorage.getItem(KEY))||0}catch(_){base=0}
+  let nat=0; /* 入力欄の元の高さ（初回の描画後に測る） */
+  const panelH=()=>{const s=iw.parentElement;return (s&&s.clientHeight)||600};
+  const maxH=()=>Math.max(MIN+20,Math.round(panelH()*0.7));   /* ドラッグで伸ばせる上限 */
+  const autoMax=()=>Math.max(MIN+20,Math.round(panelH()*0.4)); /* 入力に合わせて自動で広がる上限 */
+  ta.style.maxHeight='none';ta.style.resize='none';ta.style.overscrollBehavior='contain';
+  iw.style.position='relative';
+  const fit=()=>{
+    if(!ta.isConnected)return;
+    if(!nat){
+      ta.style.height='';
+      nat=Math.round(ta.getBoundingClientRect().height);if(!nat)return; /* まだ描画前 */
+      for(const b of iw.children)if(b.tagName==='BUTTON'){b.style.alignSelf='flex-end';b.style.height=nat+'px'}
+    }
+    const prevTop=ta.scrollTop;
+    const b=Math.min(maxH(),Math.max(MIN,base||nat));
+    ta.style.height=b+'px';
+    const bw=(parseFloat(win.getComputedStyle(ta).borderTopWidth)||0)+(parseFloat(win.getComputedStyle(ta).borderBottomWidth)||0);
+    const need=ta.scrollHeight+bw;
+    const h=Math.min(maxH(),Math.max(b,Math.min(need,autoMax())));
+    ta.style.height=h+'px';
+    if(need>h)ta.scrollTop=prevTop;
+  };
+  let _raf=0;const sched=()=>{if(_raf)return;_raf=win.requestAnimationFrame(()=>{_raf=0;try{fit()}catch(_){}})};
+  ta.addEventListener('input',sched);
+  /* 送信後などプログラムから値を変えたとき（input イベントが出ない）も高さを合わせ直す */
+  try{
+    let p=ta,desc=null;while(p&&!(desc=Object.getOwnPropertyDescriptor(p,'value')))p=Object.getPrototypeOf(p);
+    if(desc&&desc.get&&desc.set)Object.defineProperty(ta,'value',{configurable:true,enumerable:true,get(){return desc.get.call(this)},set(v){desc.set.call(this,v);sched()}});
+  }catch(_){}
+  try{const RO=win.ResizeObserver||window.ResizeObserver;if(RO&&iw.parentElement)new RO(sched).observe(iw.parentElement)}catch(_){win.addEventListener('resize',sched)}
+  /* 上の縁のつまみ */
+  const hd=doc.createElement('div');hd.className='cmt-resize';hd.title='ドラッグで入力欄の高さを変更（ダブルクリックで元に戻す）';
+  hd.style.cssText='position:absolute;left:0;right:0;top:-5px;height:10px;cursor:ns-resize;z-index:2;touch-action:none;display:flex;justify-content:center;align-items:center';
+  const grip=doc.createElement('div');grip.style.cssText='width:36px;height:3px;border-radius:2px;background:currentColor;opacity:.22;transition:opacity .15s';
+  hd.appendChild(grip);iw.insertBefore(hd,iw.firstChild);
+  hd.addEventListener('pointerenter',()=>{grip.style.opacity='.6'});
+  hd.addEventListener('pointerleave',()=>{grip.style.opacity='.22'});
+  hd.addEventListener('pointerdown',e=>{
+    if(e.button!==0)return;e.preventDefault();e.stopPropagation();
+    try{hd.setPointerCapture(e.pointerId)}catch(_){}
+    const y0=e.clientY,h0=ta.getBoundingClientRect().height;
+    const mv=ev=>{base=Math.round(Math.min(maxH(),Math.max(MIN,h0+(y0-ev.clientY))));fit()};
+    const up=()=>{hd.removeEventListener('pointermove',mv);hd.removeEventListener('pointerup',up);hd.removeEventListener('pointercancel',up);try{localStorage.setItem(KEY,String(base))}catch(_){}};
+    hd.addEventListener('pointermove',mv);hd.addEventListener('pointerup',up);hd.addEventListener('pointercancel',up);
+  });
+  hd.addEventListener('dblclick',()=>{base=0;try{localStorage.removeItem(KEY)}catch(_){};fit()});
+  sched();
+  return {fit};
+}
 function attachImagePasteToInput(container,ta,sendBtn,opts){
   opts=opts||{};const maxSide=opts.maxSide||800;
   const fi=document.createElement('input');fi.type='file';fi.accept='image/*';fi.style.display='none';
@@ -17378,6 +17440,7 @@ function openReview(nodeId,versionId,opts){
   iw.appendChild(ta);iw.appendChild(sb);side.appendChild(iw);attachMention(ta,rootOf(node));
   /* v.042：コメント入力欄に画像添付（＋ ボタン／クリップボード貼り付け）を配線 */
   const fbAttach=attachImagePasteToInput(iw,ta,sb);
+  try{enhanceCommentInput(iw,ta,{key:'fb'})}catch(_){} /* 上に伸ばせる・入力に合わせて広がる入力欄 */
   /* 「保存」バーは非表示（送信 = そのままショットページに反映するように一段化）。
      未送信の残数表示だけは残しておいたほうが親切なので、状態インジケータとして薄く表示。 */
   const submitBar=el('div','fb-submit-bar');
@@ -21338,6 +21401,7 @@ function openReel(){
   ciw.appendChild(cta);ciw.appendChild(csend);cside.appendChild(ciw);attachMention(cta,curRoot());
   /* v.042：REEL コメント欄にも画像添付（＋ ボタン／クリップボード貼り付け） */
   const reelAttach=attachImagePasteToInput(ciw,cta,csend);
+  try{enhanceCommentInput(ciw,cta,{key:'reel'})}catch(_){} /* 上に伸ばせる・入力に合わせて広がる入力欄 */
   rowEl.appendChild(cside);
 
   const rvData=()=>{const c=reelUI.clips[reelUI.cur];if(!c||!c.nodeId)return null;const n=getNode(c.nodeId);const vv=n&&n.versions.find(x=>x.id===c.vId);return vv?{node:n,v:vv}:null};
