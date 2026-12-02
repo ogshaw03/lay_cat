@@ -4699,7 +4699,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.02.004';
+const APP_VERSION='2026.12.02.005';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -17865,21 +17865,30 @@ function openReview(nodeId,versionId,opts){
      未保存（pending / ストローク / 下書き / redo）だけでなく保存済み（v.review.notes）も対象にしないと、
      保存済みの上位レイヤーが番号据え置きのまま可視ビットとズレて“孤児レイヤー”になるため、全対象で一貫して処理する。 */
   async function deleteLayer(i){
-    if(!confirm('レイヤー L'+i+' を削除しますか？（このレイヤーの描画が削除されます。保存済みの描画も対象です。元に戻せません）'))return;
-    const shift=arr=>{for(const s of arr){const L=s.layer||1;if(L>i)s.layer=L-1}};
+    /* 消すのは未送信の線と「自分が送った線」だけ。他の人が送った線は消さない（「クリア」が送信済みを消せないのと同じ考え）。
+       他の人の線がこのレイヤーに残るときは、番号を詰めると上のレイヤーの線と混ざるので、レイヤー自体は残す（番号は変えない）。 */
+    const me=currentUser();
+    const mine=n=>!!n&&n.author===me;
+    const othersLeft=v.review.notes.some(n=>!mine(n)&&(n.drawing||[]).some(s=>(s.layer||1)===i));
+    const msg=othersLeft
+      ?'レイヤー L'+i+' のあなたの描画を削除しますか？（他の人が送った描画は残るため、レイヤーは残ります。元に戻せません）'
+      :'レイヤー L'+i+' を削除しますか？（このレイヤーのあなたの描画が削除されます。送信済みの描画も対象です。元に戻せません）';
+    if(!confirm(msg))return;
+    const renum=!othersLeft; /* レイヤーごと消して番号を詰めるか */
+    const shift=arr=>{if(!renum)return;for(const s of arr){const L=s.layer||1;if(L>i)s.layer=L-1}};
     pending=pending.filter(p=>(p.layer||1)!==i);shift(pending);
     redoStack=redoStack.filter(p=>(p.layer||1)!==i);shift(redoStack);
-    if(stroke){const L=stroke.layer||1;if(L===i)stroke=null;else if(L>i)stroke.layer=L-1}
+    if(stroke){const L=stroke.layer||1;if(L===i)stroke=null;else if(renum&&L>i)stroke.layer=L-1}
     for(const dn of drafts){if(dn.drawing&&dn.drawing.length){dn.drawing=dn.drawing.filter(s=>(s.layer||1)!==i);shift(dn.drawing)}}
     drafts=drafts.filter(dn=>(dn.text&&String(dn.text).trim())||(dn.drawing&&dn.drawing.length));
-    /* 保存済みの描画も同じレイヤーを除去・繰り下げ（変更があれば保存する） */
+    /* 保存済みの描画：自分のノートからこのレイヤーを除去。番号を詰めるときは全員のノートを繰り下げ（変更があれば保存する） */
     let committed=false;
     const touched=new Set(); /* #3：この操作で描画を減らしたノートだけを掃除対象にする */
     for(const n of v.review.notes){
       if(!n.drawing||!n.drawing.length)continue;
       const before=n.drawing.length;
-      n.drawing=n.drawing.filter(s=>(s.layer||1)!==i);
-      let shifted=false;for(const s of n.drawing){const L=s.layer||1;if(L>i){s.layer=L-1;shifted=true}}
+      if(mine(n))n.drawing=n.drawing.filter(s=>(s.layer||1)!==i);
+      let shifted=false;if(renum)for(const s of n.drawing){const L=s.layer||1;if(L>i){s.layer=L-1;shifted=true}}
       if(n.drawing.length!==before)touched.add(n);
       if(n.drawing.length!==before||shifted)committed=true;
     }
@@ -17892,15 +17901,18 @@ function openReview(nodeId,versionId,opts){
       try{shotCache.delete(v.file+'|'+(n.time||'')+'|'+(n.frame||0))}catch(_){}
       if(!isVideo&&n.imgShot&&v.review.notes.includes(n)){try{const du=await annotImageShotFromImg(media,n.drawing||[],null,n.trace);if(du)n.imgShot=du}catch(_){}}
     }
-    layerVis.splice(i-1,1);layerVis.push(true);
-    if(layerCount>1)layerCount--;
-    if(activeLayer>layerCount)activeLayer=layerCount;if(activeLayer<1)activeLayer=1;
+    if(renum){
+      layerVis.splice(i-1,1);layerVis.push(true);
+      if(layerCount>1)layerCount--;
+      if(activeLayer>layerCount)activeLayer=layerCount;if(activeLayer<1)activeLayer=1;
+    }
     /* 「元に戻す」の履歴をここで区切る。以前は削除が履歴に入らず、直後の Ctrl+Z で削除前の古い番号の状態に戻り、
        削除していない線が消えて削除した線が戻っていた（番号の付け替えと可視状態は戻らない）ため */
     try{annoAfterEdit()}catch(_){}
     _resetHist();
     buildLayerPanel();drawAll();drawTimeline();updSubmit();try{renderNotes()}catch(_){}
     if(committed){persist();try{renderBody();resolveThumbs()}catch(_){}}
+    if(othersLeft){try{toast('他の人が送った描画が残っているため、レイヤー L'+i+' は残しました（あなたの描画だけ削除）')}catch(_){}}
   }
   function updateLayerPanel(){
     const f=dispFrame?dispFrame():null;
@@ -21540,21 +21552,36 @@ function openReel(){
   }
   /* レイヤー削除（アノテ窓 deleteLayer と同構造）。pending / stroke / v.review.notes[*].drawing の layer 番号を shift。 */
   function reelDeleteLayer(i){
-    if(!reelWin.confirm('レイヤー L'+i+' を削除しますか？（このレイヤーの描画が削除されます。保存済みの描画も対象です。元に戻せません）'))return;
-    const shift=arr=>{for(const s of arr){const L=s.layer||1;if(L>i)s.layer=L-1}};
+    /* 消すのは未送信の線と「自分が送った線」だけ（アノテ窓と同じ）。他の人の線がこのレイヤーに残るときは、
+       番号を詰めると上のレイヤーの線と混ざるので、レイヤー自体は残す（番号は変えない）。 */
+    const c=reelUI.clips[reelUI.cur];const vv=c?vOf(c):null;
+    const me=currentUser();
+    const mine=n=>!!n&&n.author===me;
+    const othersLeft=!!vv&&vv.review.notes.some(n=>!mine(n)&&(n.drawing||[]).some(s=>(s.layer||1)===i));
+    const msg=othersLeft
+      ?'レイヤー L'+i+' のあなたの描画を削除しますか？（他の人が送った描画は残るため、レイヤーは残ります。元に戻せません）'
+      :'レイヤー L'+i+' を削除しますか？（このクリップのこのレイヤーのあなたの描画が削除されます。送信済みの描画も対象です。元に戻せません）';
+    if(!reelWin.confirm(msg))return;
+    const renum=!othersLeft;
+    const shift=arr=>{if(!renum)return;for(const s of arr){const L=s.layer||1;if(L>i)s.layer=L-1}};
     const kept=RV.pending.filter(p=>(p.layer||1)!==i);shift(kept);
     RV.pending.splice(0,RV.pending.length,...kept);
-    if(RV.stroke){const L=RV.stroke.layer||1;if(L===i)RV.stroke=null;else if(L>i)RV.stroke.layer=L-1}
-    /* 保存済み（v.review.notes）の描画も同様に。reel_emb_ 系は同期で再構築されるが安全のため一緒に。 */
-    const c=reelUI.clips[reelUI.cur];const vv=c?vOf(c):null;
+    if(RV.stroke){const L=RV.stroke.layer||1;if(L===i)RV.stroke=null;else if(renum&&L>i)RV.stroke.layer=L-1}
+    /* 記入済みの下書き（未送信）も同じく（以前は対象外で、削除したレイヤーの線が下書きに残っていた） */
+    if(c&&Array.isArray(c.drafts)){
+      for(const dn of c.drafts){if(dn.drawing&&dn.drawing.length){dn.drawing=dn.drawing.filter(s=>(s.layer||1)!==i);shift(dn.drawing)}}
+      c.drafts=c.drafts.filter(dn=>(dn.text&&String(dn.text).trim())||(dn.drawing&&dn.drawing.length)||dn.attachImg);
+    }
+    /* 保存済み（v.review.notes）：自分のノートからこのレイヤーを除去。番号を詰めるときは全員のノートを繰り下げ。
+       reel_emb_ 系は同期で再構築されるが安全のため一緒に。 */
     let committed=false;
     const touched=new Set(); /* この操作で線を減らしたノート（掃除・サムネ作り直しの対象） */
     if(vv){
       for(const n of vv.review.notes){
         if(!n.drawing||!n.drawing.length)continue;
         const before=n.drawing.length;
-        n.drawing=n.drawing.filter(s=>(s.layer||1)!==i);
-        let shifted=false;for(const s of n.drawing){const L=s.layer||1;if(L>i){s.layer=L-1;shifted=true}}
+        if(mine(n))n.drawing=n.drawing.filter(s=>(s.layer||1)!==i);
+        let shifted=false;if(renum)for(const s of n.drawing){const L=s.layer||1;if(L>i){s.layer=L-1;shifted=true}}
         if(n.drawing.length!==before)touched.add(n);
         if(n.drawing.length!==before||shifted)committed=true;
       }
@@ -21564,9 +21591,12 @@ function openReel(){
       /* 線を減らしたコメントのサムネのキャッシュを捨てる（削除した線が表示され続けないように） */
       for(const n of touched){try{if(typeof shotCache!=='undefined')shotCache.delete(vv.file+'|'+(n.time||'')+'|'+(n.frame||0))}catch(_){}}
     }
-    RV.layerVis.splice(i-1,1);RV.layerVis.push(true);
-    if(RV.layerCount>1)RV.layerCount--;
-    if(RV.activeLayer>RV.layerCount)RV.activeLayer=RV.layerCount;if(RV.activeLayer<1)RV.activeLayer=1;
+    if(renum){
+      /* 表示／非表示はクリップごと（loadCur で c._layerVis を割り当て）なので、詰めるのはこのクリップの分だけ */
+      RV.layerVis.splice(i-1,1);RV.layerVis.push(true);
+      if(RV.layerCount>1)RV.layerCount--;
+      if(RV.activeLayer>RV.layerCount)RV.activeLayer=RV.layerCount;if(RV.activeLayer<1)RV.activeLayer=1;
+    }
     /* 「元に戻す」の履歴をここで区切る（以前は削除後の Ctrl+Z で削除前の古い番号の pending に戻り、
        削除していない線が消えて削除した線が戻っていた） */
     RV.hist=[];RV.histIdx=-1;
@@ -21574,6 +21604,7 @@ function openReel(){
     /* 同期＋persist */
     try{reelAfterEdit(c)}catch(_){}
     if(committed)scheduleReelPersist();
+    if(othersLeft){try{toastIn(d,'他の人が送った描画が残っているため、レイヤー L'+i+' は残しました（あなたの描画だけ削除）')}catch(_){}}
   }
   function updateLayerPanel(){
     const dt=rvData();const f=dispF();
@@ -23163,6 +23194,9 @@ function openReel(){
     if(c){try{reelHydratePending(c)}catch(_){}}
     RV.pending=(c&&(c.pending||(c.pending=[])))||[];
     RV.stroke=null;RV.last=-1;RV.layerCount=1;
+    /* レイヤーの表示／非表示はクリップごとに覚える（以前は REEL 全体で共通だったため、あるクリップでレイヤーを削除して
+       番号を詰めると、別のクリップで非表示にしていたレイヤーが 1 つずれていた）。リール保存（reels.json）には入らない */
+    RV.layerVis=(c&&(c._layerVis||(c._layerVis=[true,true,true,true,true])))||[true,true,true,true,true];
     /* クリップ切替で RV.pending が別クリップの c.pending 参照に切り替わる。古い履歴を残すと
        Undo で「A クリップの pending 状態を B クリップの c.pending に書き込む」事故（N2-pending）が
        起きるため、切替の都度リセットして現在クリップの pending から履歴を積み直す。 */
