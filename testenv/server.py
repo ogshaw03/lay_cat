@@ -1019,6 +1019,23 @@ class Handler(BaseHTTPRequestHandler):
                                'path': key, 'status': 403, 'denied': reason})
                 return self.send_json(403, {'error': 'not-a-project-member', 'tid': tid, 'pid': pid, 'reason': reason}, cors)
 
+        # オーナーと運営だけの操作（Worker の canManageProject と同じ）
+        owner = str((acc or {}).get('owner') or '').lower()
+        with LOCK:
+            manage = reason == 'personal-self' or (owner and owner == email) or r2_is_staff(email)
+        deny = (kind == 'purge') or (method == 'DELETE' and suffix in ('_access.json', 'laycat.project.json') and not q.get('mpu'))
+        if kind == 'object' and method == 'PUT' and suffix == '_access.json':
+            try:
+                nxt = str((json.loads(body.decode('utf-8')) or {}).get('owner') or '').lower()
+            except Exception:
+                nxt = ''
+            if not nxt:
+                return self.send_json(400, {'error': 'invalid-access-json'}, cors)
+            deny = not (not owner and nxt == email)
+        if deny and not manage:
+            log_event({'port': self.port, 'user': email, 'area': 'r2', 'op': method.lower(),
+                       'path': key, 'status': 403, 'denied': 'owner-only'})
+            return self.send_json(403, {'error': 'owner-only'}, cors)
         if kind == 'list' and method == 'GET':
             delay = self.fault('r2', 'GET', key, False, 'list')
             with LOCK:

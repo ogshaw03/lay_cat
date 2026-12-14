@@ -43,6 +43,10 @@
  *   - 条件付き PUT（If-Match）：読んだ後に他の人が書いていたら 412 を返して書かない（同時保存の上書き防止）。
  *     ETag はブラウザから読めるように公開する（access-control-expose-headers）。
  *   - list：1,000 件を超える場合に続きを取れるよう cursor を受け取り・返す。
+ *   - 全削除（purge）・参加者名簿（_access.json）の書き換えと削除・laycat.project.json の削除は、オーナーと運営だけ。
+ *     （個々のファイルの保存・削除は、動画の差し替えや版の削除に必要なため、従来どおり参加者ができる）
+ *   - purge はまとめて削除し、途中で止まっても続きからやり直せるよう _access.json を最後に消す。
+ *   - 動画・画像は、ブラウザが一度取ったものを使い回せるようにする（cache-control。ファイル名は毎回新しいので中身は変わらない）。
  *   いずれも旧クライアントの動作は変わらない（ヘッダー・クエリを付けたときだけ働く）。
  *
  * tid の形式検証：
@@ -132,10 +136,17 @@ async function loadProjectAccess(env, tid, pid) {
   const cached = _aclCache.get(ck);
   if (cached && (Date.now() - cached.at) < 30 * 1000) return cached.access;
   const key = r2KeyFor(tid, pid, ACCESS_JSON_NAME);
+  // R2 を読めなかったときは「名簿が無い」と扱わない（覚えもしない）。無いことにすると、その間だけ
+  // オーナーのいないプロジェクトとみなされ、他の人が自分をオーナーにして書けてしまう
+  let txt = null;
   try {
     const obj = await env.R2.get(key);
-    if (!obj) { _aclCache.set(ck, { at: Date.now(), access: null }); return null; }
-    const txt = await obj.text();
+    txt = obj ? await obj.text() : null;
+  } catch (_) {
+    throw new Error('access-read-failed');
+  }
+  if (txt === null) { _aclCache.set(ck, { at: Date.now(), access: null }); return null; }
+  try {
     const parsed = JSON.parse(txt);
     _aclCache.set(ck, { at: Date.now(), access: parsed });
     return parsed;
@@ -240,6 +251,14 @@ async function checkTenantAndProjectAcl(env, tid, pid, email) {
   // なくてもアクセス可能）は削除。緊急対応時は operator が明示的に _access.json に
   // 自分を追加する／テナント管理者に依頼する形で解決する。
   return { allowed: false, reason: 'not-a-member', access };
+}
+
+// オーナーだけの操作（全削除・名簿の変更）を許すか。画面側の「オーナー本人か運営」と同じ規則
+async function canManageProject(env, aclResult, email) {
+  if (aclResult.reason === 'personal-self') return true;
+  const owner = String((aclResult.access && aclResult.access.owner) || '').toLowerCase();
+  if (owner && owner === String(email || '').toLowerCase()) return true;
+  return await isStaffEmail(env, email);
 }
 
 // ブートストラップ：_access.json が無い新規プロジェクトの初回 PUT のみ許可（owner=自分で body 指定）
@@ -791,7 +810,7 @@ export default {
         if (seen.has(ms.pid)) continue;
         seen.add(ms.pid);
         try {
-          const access = await loadProjectAccess(env, ms.tid, ms.pid);
+          const access = await loadProjectAccess(env, ms.tid, ms.pid).catch(() => null);
           if (!access) continue; // ゴースト（_access.json 消滅）はスキップ
           const isOwner = String(access.owner || '').toLowerCase() === me;
           const isMember = (access.members || []).map(x => String(x || '').toLowerCase()).includes(me);
@@ -807,7 +826,7 @@ export default {
         if (seen.has(pid)) continue;
         seen.add(pid);
         try {
-          const access = await loadProjectAccess(env, tid, pid);
+          const access = await loadProjectAccess(env, tid, pid).catch(() => null);
           const owner = access ? (access.owner || null) : null;
           const members = access ? (access.members || []) : [];
           results.push({
@@ -863,7 +882,12 @@ export default {
     if (!isValidPid(pid)) return respond(json(env, req, { error: 'invalid-pid' }, 400));
 
     // テナント＋プロジェクト ACL
-    const aclResult = await checkTenantAndProjectAcl(env, tid, pid, payload.email);
+    // 名簿の変更・全削除は、覚えている内容（最大 30 秒前）ではなく必ず最新の名簿で判定する
+    if (kind === 'purge' || (keySuffix === ACCESS_JSON_NAME && req.method !== 'GET')) invalidateProjectAccess(tid, pid);
+    let aclResult = null;
+    try { aclResult = await checkTenantAndProjectAcl(env, tid, pid, payload.email); } catch (_) {
+      return respond(json(env, req, { error: 'access-temporarily-unavailable' }, 503), 'tid=' + tid + ' pid=' + pid + ' access_read_failed');
+    }
     let willBootstrap = false;
     if (!aclResult.allowed) {
       if (aclResult.reason === 'no-access-json' && kind === 'object') {
@@ -904,17 +928,24 @@ export default {
 
     // purge
     if (kind === 'purge' && req.method === 'DELETE') {
+      if (!(await canManageProject(env, aclResult, payload.email))) {
+        return respond(json(env, req, { error: 'owner-only' }, 403), 'tid=' + tid + ' pid=' + pid + ' purge_denied');
+      }
       const prefix = projectPrefix(tid, pid);
       const preAccess = aclResult && aclResult.access ? aclResult.access : null;
-      let cursor = undefined, total = 0;
+      const accessKey = r2KeyFor(tid, pid, ACCESS_JSON_NAME);
+      let total = 0;
+      // 1,000 件ずつまとめて消す（1 件ずつだと無料プランの「1 回の処理で 1,000 回まで」に当たって途中で止まる）
       while (true) {
-        const list = await env.R2.list({ prefix, cursor });
-        if (!list.objects.length) break;
-        await Promise.all(list.objects.map(o => env.R2.delete(o.key)));
-        total += list.objects.length;
+        const list = await env.R2.list({ prefix, limit: 1000 });
+        const keys = list.objects.map(o => o.key).filter(k => k !== accessKey);
+        if (!keys.length) break;
+        await env.R2.delete(keys);
+        total += keys.length;
         if (!list.truncated) break;
-        cursor = list.cursor;
       }
+      await env.R2.delete(accessKey); // 名簿は最後（途中で止まっても、オーナーがもう一度実行できる）
+      total++;
       invalidateProjectAccess(tid, pid);
       if (ctx && typeof ctx.waitUntil === 'function' && preAccess) {
         ctx.waitUntil(purgeProjectMemberships(env, pid, preAccess).catch(e => {
@@ -939,6 +970,7 @@ export default {
         obj.writeHttpMetadata(h);
         if (!h.get('content-type')) h.set('content-type', 'application/octet-stream');
         h.set('etag', obj.httpEtag);
+        if (/^(media|thumbnails|reference\/Media)\//.test(keySuffix)) h.set('cache-control', 'private, max-age=31536000, immutable');
         audit(200, 'key=' + key + ' size=' + obj.size);
         return new Response(obj.body, { status: 200, headers: h });
       }
@@ -953,6 +985,16 @@ export default {
         let bodyText = null;
         if (isAccessJson) {
           bodyText = await req.text();
+          let next = null;
+          try { next = JSON.parse(bodyText); } catch (_) {}
+          const nextOwner = String((next && next.owner) || '').toLowerCase();
+          if (!nextOwner) return respond(json(env, req, { error: 'invalid-access-json' }, 400), 'key=' + key);
+          // まだ名簿が無いプロジェクトは、自分をオーナーにして作る場合だけ。ある場合はオーナーと運営だけ
+          const hasOwner = !!(aclResult.access && aclResult.access.owner);
+          const me = String(payload.email || '').toLowerCase();
+          if (!((!hasOwner && nextOwner === me) || await canManageProject(env, aclResult, payload.email))) {
+            return respond(json(env, req, { error: 'owner-only' }, 403), 'key=' + key + ' access_denied');
+          }
         }
         // 条件付き PUT：If-Match が付いていれば、その ETag のまま変わっていないときだけ書く
         const ifMatch = normalizeEtag(req.headers.get('if-match'));
@@ -979,6 +1021,9 @@ export default {
       }
       if (req.method === 'DELETE') {
         const isAccessJson = (keySuffix === ACCESS_JSON_NAME);
+        if ((isAccessJson || keySuffix === 'laycat.project.json') && !(await canManageProject(env, aclResult, payload.email))) {
+          return respond(json(env, req, { error: 'owner-only' }, 403), 'key=' + key + ' delete_denied');
+        }
         let oldAccess = null;
         if (isAccessJson) oldAccess = aclResult && aclResult.access ? aclResult.access : null;
         await env.R2.delete(key);
