@@ -41,7 +41,7 @@ py testenv/server.py
 | ログイン判定（roleFor・テナント判定・拒否画面） | **本物**が動く（下の差し替えで認証ゲートを有効化） |
 | Firebase Auth / Firestore | 偽物（`fakefirebase/`）。データは `data/firestore.json`、全ユーザー共有 |
 | NAS（フォルダ） | 偽物。`showDirectoryPicker` を差し替え、`data/nas/` を読み書きするシムを返す |
-| R2 Worker | 偽物（`server.py`）。本物の Worker と同じ URL・同じ ACL 判定（`_access.json`／テナント所属） |
+| R2 Worker | 偽物（`server.py`）。本物の Worker と同じ URL・同じ ACL 判定（`_access.json`／テナント所属）。1 回 100MB の送信上限・分割送信・条件付き保存（If-Match）も再現 |
 
 HTML 配信時に `server.py` が次だけ差し替えます（`PATCHES`）。効いていないとコンソールに赤字で警告が出ます。
 
@@ -117,7 +117,7 @@ localStorage.removeItem('__testenv_perm')         // 元に戻す
 |---|---|---|
 | `status_race.js` | ① 自動取り込み中にステータスを変えると、画面が古い値に戻るか | NAS プロジェクトのタブで `await __testenv.run('status_race')` |
 | `status_save_fail.js` | ② ステータスの保存失敗が利用者に知らされるか／変更が残るか | `await __testenv.run('status_save_fail')` |
-| `r2_lost_update.js` | ③ R2 で A のステータス変更が B の無関係な保存で消えるか | 2 タブで step 1→2→3（ファイル先頭の説明参照） |
+| `r2_lost_update.js` | ③ R2 で A のステータス変更が B の無関係な保存で消えるか（v.2026.12.14.002 で修正済み・回帰確認用） | 2 タブで step 1→2→3（ファイル先頭の説明参照） |
 
 ## 再現できないこと
 

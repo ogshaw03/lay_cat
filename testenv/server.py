@@ -525,6 +525,20 @@ def r2_list_prefix(prefix: str):
     return out
 
 
+# 分割アップロード（Worker v2.2.0 と同じ ?mpu=...）。送りかけはメモリに置く（再起動で消える）
+MPU = {}
+R2_REQ_MAX = 100 * 1024 * 1024   # Cloudflare Free／Pro の 1 リクエスト上限（Worker に届く前に 413）
+
+
+def r2_etag(key: str):
+    """条件付き PUT（If-Match）用。中身が同じでも書き直せば変わる"""
+    ap = r2_abs(key)
+    if not os.path.isfile(ap):
+        return None
+    meta = R2M.get(key) or {}
+    return '%x-%x' % (os.path.getsize(ap), int(float(meta.get('t') or 0) * 1000000))
+
+
 def r2_tenant_projects(tid):
     d = os.path.join(R2_DIR, 'tenants', tid, 'projects')
     if not os.path.isdir(d):
@@ -926,7 +940,12 @@ class Handler(BaseHTTPRequestHandler):
     def h_r2(self, method, path):
         cors = {'Access-Control-Allow-Origin': self.headers.get('Origin') or '*',
                 'Access-Control-Allow-Methods': 'GET,PUT,DELETE,POST,OPTIONS',
-                'Access-Control-Allow-Headers': 'authorization,content-type,x-laycat-content-type'}
+                'Access-Control-Allow-Headers': 'authorization,content-type,x-laycat-content-type,if-match',
+                'Access-Control-Expose-Headers': 'etag'}
+        q = parse_qs(urlsplit(self.path).query)
+        if method == 'PUT' and int(self.headers.get('Content-Length') or 0) > R2_REQ_MAX:
+            self.close_connection = True
+            return self.send(413, b'<h1>413 Payload Too Large</h1>', 'text/html')
         if method == 'OPTIONS':
             return self.send(204, b'', 'text/plain', cors)
         auth = self.headers.get('Authorization') or ''
@@ -977,7 +996,7 @@ class Handler(BaseHTTPRequestHandler):
         if not ID_FMT.match(pid):
             return self.send_json(400, {'error': 'invalid-pid'}, cors)
         key = r2_key(tid, pid, suffix)
-        body = self.body() if method == 'PUT' else b''
+        body = self.body() if method in ('PUT', 'POST') else b''
         with LOCK:
             ok, reason, acc = r2_acl(tid, pid, email)
         if not ok:
@@ -1020,6 +1039,8 @@ class Handler(BaseHTTPRequestHandler):
             log_event({'port': self.port, 'user': email, 'area': 'r2', 'op': 'purge', 'path': key,
                        'status': 200, 'count': len(objs)})
             return self.send_json(200, {'deleted': len(objs)}, cors)
+        if kind == 'object' and q.get('mpu'):
+            return self.h_r2_mpu(method, q, key, body, email, cors)
         if kind == 'object':
             if method in ('GET', 'HEAD'):
                 delay = self.fault('r2', 'GET', key, False, 'get')
@@ -1031,7 +1052,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(404, {'error': 'not-found'}, cors)
                 self.log_read('r2', 'get', key, 200, delay)
                 h = dict(cors)
-                h['ETag'] = '"%x-%x"' % (len(data), int(float(meta.get('t') or 0) * 1000))
+                h['ETag'] = '"%s"' % r2_etag(key)
                 return self.send(200, data, meta.get('ct') or 'application/octet-stream', h)
             if method == 'PUT':
                 self.fault('r2', 'PUT', key, True, 'put')
@@ -1039,8 +1060,11 @@ class Handler(BaseHTTPRequestHandler):
                 limit = 10 * 1024 * 1024 if key.lower().endswith('.json') else 500 * 1024 * 1024
                 if len(body) > limit:
                     return self.send_json(413, {'error': 'payload-too-large', 'limit': limit, 'size': len(body)}, cors)
+                want = re.sub(r'^W/', '', self.headers.get('If-Match') or '').strip('"')
                 with LOCK:
                     ap = r2_abs(key)
+                    if want and r2_etag(key) != want:
+                        return self.send_json(412, {'error': 'precondition-failed'}, cors)
                     os.makedirs(os.path.dirname(ap), exist_ok=True)
                     existed = os.path.exists(ap)
                     atomic_write(ap, body)
@@ -1062,6 +1086,47 @@ class Handler(BaseHTTPRequestHandler):
                 log_event({'port': self.port, 'user': email, 'area': 'r2', 'op': 'delete', 'path': key,
                            'status': 200 if existed else 404})
                 return self.send_json(200, {'ok': True}, cors)
+        return self.send_json(405, {'error': 'method-not-allowed'}, cors)
+
+    # ---- 分割アップロード（worker/laycat-r2-api.js の handleMultipart を簡易再現）
+    def h_r2_mpu(self, method, q, key, body, email, cors):
+        op = q['mpu'][0]
+        uid = (q.get('uploadId') or [''])[0]
+        if key.lower().endswith('.json'):
+            return self.send_json(400, {'error': 'mpu-not-allowed'}, cors)
+        if op == 'create' and method == 'POST':
+            try:
+                b = json.loads(body.decode('utf-8') or '{}')
+            except Exception:
+                b = {}
+            if int(b.get('size') or 0) > 2 * 1024 * 1024 * 1024:
+                return self.send_json(413, {'error': 'payload-too-large', 'limit': 2 * 1024 * 1024 * 1024}, cors)
+            uid = rand_id(24)
+            MPU[uid] = {'key': key, 'ct': b.get('contentType') or 'application/octet-stream', 'parts': {}}
+            return self.send_json(200, {'ok': True, 'uploadId': uid}, cors)
+        up = MPU.get(uid)
+        if not up or up['key'] != key:
+            return self.send_json(502, {'error': 'multipart-failed', 'detail': 'no such upload'}, cors)
+        if op == 'part' and method == 'PUT':
+            self.fault('r2', 'PUT', key, True, 'part')
+            n = int((q.get('part') or ['0'])[0])
+            up['parts'][n] = body
+            return self.send_json(200, {'ok': True, 'partNumber': n, 'etag': 'p%d-%d' % (n, len(body))}, cors)
+        if op == 'complete' and method == 'POST':
+            data = b''.join(up['parts'][n] for n in sorted(up['parts']))
+            with LOCK:
+                ap = r2_abs(key)
+                os.makedirs(os.path.dirname(ap), exist_ok=True)
+                atomic_write(ap, data)
+                R2M[key] = {'ct': up['ct'], 'size': len(data), 'uploaded': now_iso(), 't': time.time()}
+                save_json(R2_META, R2M)
+            MPU.pop(uid, None)
+            log_event({'port': self.port, 'user': email, 'area': 'r2', 'op': 'create', 'path': key,
+                       'bytes': len(data), 'status': 200, 'parts': True})
+            return self.send_json(200, {'ok': True, 'key': key, 'size': len(data)}, cors)
+        if op == 'abort' and method == 'DELETE':
+            MPU.pop(uid, None)
+            return self.send_json(200, {'ok': True}, cors)
         return self.send_json(405, {'error': 'method-not-allowed'}, cors)
 
     # 操作ユーザー：R2 は Authorization（testenv トークン）から、それ以外は X-Testenv-User ヘッダーから

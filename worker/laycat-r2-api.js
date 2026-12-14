@@ -19,6 +19,10 @@
  *   DELETE  /api/r2/tenants/<tid>/projects/<pid>/<path>  → R2 DELETE
  *   GET     /api/r2/list/tenants/<tid>/projects/<pid>/   → R2 LIST（prefix）
  *   DELETE  /api/r2/purge/tenants/<tid>/projects/<pid>/  → R2 LIST→DELETE 全消し
+ *   POST    /api/r2/tenants/<tid>/projects/<pid>/<path>?mpu=create                → 分割アップロード開始
+ *   PUT     /api/r2/tenants/<tid>/projects/<pid>/<path>?mpu=part&uploadId=&part=  → 分割の 1 つを送る
+ *   POST    /api/r2/tenants/<tid>/projects/<pid>/<path>?mpu=complete&uploadId=    → 1 つのファイルにまとめる
+ *   DELETE  /api/r2/tenants/<tid>/projects/<pid>/<path>?mpu=abort&uploadId=       → 分割アップロードの取り消し
  *   GET     /api/r2/mine                               → 参加可能プロジェクト一覧
  *   POST    /api/r2/rebuild-memberships                → 運営専用：Firestore 再構築
  *
@@ -32,6 +36,14 @@
  *     - owner / members に自分が含まれる → 許可（クロステナント ゲスト用）
  *     - operatorEmails → 常時許可（運営エスカレーション）
  *   段階1〜3 のいずれかで許可されれば OK。
+ *
+ * === v2.2.0 変更点（2026-12-14） ===
+ *   - 分割アップロード（?mpu=...）：Cloudflare の Free／Pro は 1 リクエスト 100MB までのため、
+ *     それを超える動画はクライアントが分割して送り、R2 側で 1 つにまとめる。合計の上限は MAX_ANY_BYTES。
+ *   - 条件付き PUT（If-Match）：読んだ後に他の人が書いていたら 412 を返して書かない（同時保存の上書き防止）。
+ *     ETag はブラウザから読めるように公開する（access-control-expose-headers）。
+ *   - list：1,000 件を超える場合に続きを取れるよう cursor を受け取り・返す。
+ *   いずれも旧クライアントの動作は変わらない（ヘッダー・クエリを付けたときだけ働く）。
  *
  * tid の形式検証：
  *   - 'operator'（固定）
@@ -609,7 +621,8 @@ function corsHeaders(env, req) {
   return {
     'access-control-allow-origin': allow,
     'access-control-allow-methods': 'GET,PUT,DELETE,POST,OPTIONS',
-    'access-control-allow-headers': 'authorization,content-type,x-laycat-content-type',
+    'access-control-allow-headers': 'authorization,content-type,x-laycat-content-type,if-match',
+    'access-control-expose-headers': 'etag',
     'access-control-max-age': '86400',
     'vary': 'Origin',
   };
@@ -620,6 +633,60 @@ function json(env, req, obj, status) {
     status: status || 200,
     headers: { 'content-type': 'application/json', ...corsHeaders(env, req) },
   });
+}
+
+// ETag の表記ゆれ（W/ 付き・引用符）を外す。圧縮配信では Cloudflare が W/ を付けることがある。
+function normalizeEtag(v) {
+  return String(v || '').trim().replace(/^W\//i, '').replace(/^"|"$/g, '');
+}
+
+// ---------- 分割アップロード ----------
+const MPU_MAX_PARTS = 10000;
+async function handleMultipart(env, req, url, key, mpu) {
+  // JSON（プロジェクトデータ・_access.json）は対象外。メディアだけ
+  if (/\.json$/i.test(key)) return json(env, req, { error: 'mpu-not-allowed' }, 400);
+  const maxAny = parseInt(env.MAX_ANY_BYTES || '0', 10) || DEFAULT_MAX_ANY;
+  try {
+    if (mpu === 'create' && req.method === 'POST') {
+      const b = await req.json().catch(() => ({}));
+      const size = Number(b && b.size) || 0;
+      if (size > maxAny) return json(env, req, { error: 'payload-too-large', limit: maxAny, size }, 413);
+      const contentType = String((b && b.contentType) || 'application/octet-stream').slice(0, 200);
+      const up = await env.R2.createMultipartUpload(key, { httpMetadata: { contentType } });
+      return json(env, req, { ok: true, uploadId: up.uploadId, limit: maxAny });
+    }
+    const uploadId = url.searchParams.get('uploadId') || '';
+    if (!uploadId) return json(env, req, { error: 'no-upload-id' }, 400);
+    const up = env.R2.resumeMultipartUpload(key, uploadId);
+    if (mpu === 'part' && req.method === 'PUT') {
+      const n = parseInt(url.searchParams.get('part') || '0', 10);
+      if (!(n >= 1 && n <= MPU_MAX_PARTS)) return json(env, req, { error: 'invalid-part' }, 400);
+      const p = await up.uploadPart(n, req.body);
+      return json(env, req, { ok: true, partNumber: p.partNumber, etag: p.etag });
+    }
+    if (mpu === 'complete' && req.method === 'POST') {
+      const b = await req.json().catch(() => ({}));
+      const parts = (Array.isArray(b && b.parts) ? b.parts : [])
+        .map(p => ({ partNumber: Number(p && p.partNumber), etag: String((p && p.etag) || '') }))
+        .filter(p => p.partNumber >= 1 && p.etag)
+        .sort((x, y) => x.partNumber - y.partNumber);
+      if (!parts.length) return json(env, req, { error: 'no-parts' }, 400);
+      const obj = await up.complete(parts);
+      if (obj.size > maxAny) {
+        await env.R2.delete(key);
+        return json(env, req, { error: 'payload-too-large', limit: maxAny, size: obj.size }, 413);
+      }
+      return json(env, req, { ok: true, key, size: obj.size });
+    }
+    if (mpu === 'abort' && req.method === 'DELETE') {
+      await up.abort();
+      return json(env, req, { ok: true });
+    }
+    return json(env, req, { error: 'method-not-allowed' }, 405);
+  } catch (e) {
+    // 期限切れ・取り消し済みの uploadId、R2 側の一時エラーなど。クライアントは再試行か中止を判断する
+    return json(env, req, { error: 'multipart-failed', detail: String(e && e.message || e).slice(0, 200) }, 502);
+  }
 }
 
 // ---------- Router ----------
@@ -637,7 +704,10 @@ export default {
         const ex = extra ? ' ' + extra : '';
         console.log('[audit] ' + new Date().toISOString() + ' ' + req.method + ' ' + path + ' email=' + auditEmail + ' status=' + status + ' dur=' + dur + 'ms' + ex);
         const method = req.method;
-        const shouldLog = (method === 'PUT' || method === 'DELETE' || method === 'POST' || status >= 400);
+        /* 分割アップロードの 1 つ 1 つは記録しない（開始と完了だけ残す。1 本の動画で数十件になるため） */
+        const pp = parseTenantPath(path);
+        const isOkPart = method === 'PUT' && status < 400 && url.searchParams.get('mpu') === 'part' && !!pp && pp.kind === 'object';
+        const shouldLog = !isOkPart && (method === 'PUT' || method === 'DELETE' || method === 'POST' || status >= 400);
         if (shouldLog && ctx && typeof ctx.waitUntil === 'function') {
           const parsed = parseTenantPath(path);
           const tid = parsed ? parsed.tid : '-';
@@ -824,10 +894,11 @@ export default {
     // list
     if (kind === 'list' && req.method === 'GET') {
       const prefix = r2KeyFor(tid, pid, keySuffix);
-      const list = await env.R2.list({ prefix });
+      const list = await env.R2.list({ prefix, cursor: url.searchParams.get('cursor') || undefined });
       return respond(json(env, req, {
         objects: list.objects.map(o => ({ key: o.key, size: o.size, uploaded: o.uploaded })),
         truncated: list.truncated,
+        cursor: list.truncated ? list.cursor : undefined,
       }), 'count=' + list.objects.length);
     }
 
@@ -857,6 +928,10 @@ export default {
     if (kind === 'object') {
       const key = r2KeyFor(tid, pid, keySuffix);
 
+      // 分割アップロード（100MB を超えるメディア用）。書き込み権限は上の ACL 判定を通った人だけ。
+      const mpu = url.searchParams.get('mpu');
+      if (mpu) return respond(await handleMultipart(env, req, url, key, mpu), 'key=' + key + ' mpu=' + mpu);
+
       if (req.method === 'GET') {
         const obj = await env.R2.get(key);
         if (!obj) return respond(json(env, req, { error: 'not-found' }, 404), 'key=' + key);
@@ -878,9 +953,14 @@ export default {
         let bodyText = null;
         if (isAccessJson) {
           bodyText = await req.text();
-          await env.R2.put(key, bodyText, { httpMetadata: { contentType } });
-        } else {
-          await env.R2.put(key, req.body, { httpMetadata: { contentType } });
+        }
+        // 条件付き PUT：If-Match が付いていれば、その ETag のまま変わっていないときだけ書く
+        const ifMatch = normalizeEtag(req.headers.get('if-match'));
+        const putOpts = { httpMetadata: { contentType } };
+        if (ifMatch) putOpts.onlyIf = { etagMatches: ifMatch };
+        const putRes = await env.R2.put(key, isAccessJson ? bodyText : req.body, putOpts);
+        if (ifMatch && !putRes) {
+          return respond(json(env, req, { error: 'precondition-failed' }, 412), 'key=' + key + ' if_match_failed');
         }
         if (isAccessJson) {
           invalidateProjectAccess(tid, pid);
