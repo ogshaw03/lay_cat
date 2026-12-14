@@ -1315,7 +1315,8 @@ const STATUS={
 };
 
 let _c=0;
-function newId(p){_c++;return p+'_'+Date.now().toString(36)+_c.toString(36)}
+/* 末尾の乱数：別の人が同じ瞬間（1/1000 秒）に作ったものと ID が重なり、合流のときに片方が消えるのを防ぐ */
+function newId(p){_c++;return p+'_'+Date.now().toString(36)+_c.toString(36)+Math.random().toString(36).slice(2,6).padEnd(4,'0')}
 /* 動画ファイル判定：MIMEが空/非標準でも拡張子で動画と判定する（.mov=video/quicktime を確実に受け入れるため。一部OS/ブラウザは.movのMIMEを空で返す） */
 function isVideoFile(f){if(!f)return false;if(((f.type||'')+'').toLowerCase().startsWith('video/'))return true;return /\.(mov|qt|mp4|m4v|webm|ogv|ogg|avi|mkv|m2ts|mts)$/i.test(f.name||'')}
 function isExrFile(f){if(!f)return false;return /\.exr$/i.test(f.name||'')}
@@ -2440,15 +2441,83 @@ const storage={
     },
 
     /* v.013：url は呼び出し元で _urlFor() で解決済みの絶対 URL を渡す。 */
-    async _fetchUrl(method,url,body,contentType){
+    async _fetchUrl(method,url,body,contentType,extraHeaders){
       if(method!=='GET'&&_writesBlocked())throw new Error('メンテナンス中のため保存を停止しています');
       const tok=await this._token();if(!tok)throw new Error('未ログイン（R2 認証に必要）');
       const headers={authorization:'Bearer '+tok};
       if(body!=null&&contentType)headers['x-laycat-content-type']=contentType;
+      if(extraHeaders)Object.assign(headers,extraHeaders);
       return await fetch(url,{method,headers,body});
     },
-    async put(key,body,contentType,opts){
-      try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('PUT',url,body,contentType||'application/octet-stream');return r.ok}catch(_){return false}
+    async put(key,body,contentType,opts){return (await this.putEx(key,body,contentType,opts)).ok},
+    /* put の結果つき版：{ok, reason, status}。reason＝'network'（通信）／'auth'（401・403）／'needs-update'（分割送信に未対応の古い Worker）
+       ／'over-limit'（サーバーの上限超え・limit 付き）／'http'（その他）。
+       【100MB 超の動画】Cloudflare の Free／Pro は 1 回の送信が 100MB まで（超えると Worker に届く前に 413）。
+       大きいファイルは分割して送り、R2 側で 1 つにまとめる（_putMultipart）。それ以外は従来どおり 1 回で送る。 */
+    _MPU_OVER:90*1024*1024,   /* これを超えたら分割 */
+    _MPU_PART:16*1024*1024,   /* 1 回に送る大きさ（R2 の決まりで最後以外は同じ大きさ・5MB 以上） */
+    _MPU_PARALLEL:3,
+    async putEx(key,body,contentType,opts){
+      const ct=contentType||'application/octet-stream';
+      let url;try{url=await this._urlFor('object',key,opts)}catch(_){return {ok:false,reason:'http'}}
+      if(typeof Blob!=='undefined'&&body instanceof Blob&&body.size>this._MPU_OVER)return await this._putMultipart(url,key,body,ct,opts);
+      try{const r=await this._fetchUrl('PUT',url,body,ct);return r.ok?{ok:true}:this._putFail(r.status)}catch(_){return {ok:false,reason:'network'}}
+    },
+    _putFail(status,limit){return {ok:false,status,limit,reason:(status===401||status===403)?'auth':(status===413?'over-limit':'http')}},
+    async _putMultipart(url,key,blob,ct,opts){
+      const onProgress=(opts&&typeof opts.onProgress==='function')?opts.onProgress:null;
+      const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+      /* 通信エラー・混雑（429）・サーバーエラー（5xx）は間を空けて数回やり直す */
+      const call=async(method,u,body,type,tries)=>{
+        let last=null;
+        for(let i=0;i<tries;i++){
+          if(i)await sleep([1000,3000,8000][i-1]||8000);
+          try{const r=await this._fetchUrl(method,u,body,type);if(r.ok||!(r.status===429||r.status>=500))return r;last=r}catch(_){last=null}
+        }
+        return last;
+      };
+      const cr=await call('POST',url+'?mpu=create',JSON.stringify({size:blob.size,contentType:ct}),'application/json',3);
+      if(!cr)return {ok:false,reason:'network'};
+      if(cr.status===405||cr.status===404)return {ok:false,reason:'needs-update',status:cr.status};
+      let cj=null;try{cj=await cr.json()}catch(_){}
+      if(!cr.ok)return this._putFail(cr.status,cj&&cj.limit);
+      const uploadId=cj&&cj.uploadId;if(!uploadId)return {ok:false,reason:'needs-update',status:cr.status};
+      const q='&uploadId='+encodeURIComponent(uploadId);
+      const total=Math.ceil(blob.size/this._MPU_PART),parts=new Array(total);
+      let next=0,sent=0,fail=null;
+      const worker=async()=>{
+        while(!fail){
+          const i=next++;if(i>=total)return;
+          const chunk=blob.slice(i*this._MPU_PART,Math.min(blob.size,(i+1)*this._MPU_PART));
+          const r=await call('PUT',url+'?mpu=part&part='+(i+1)+q,chunk,ct,4);
+          let j=null;if(r&&r.ok){try{j=await r.json()}catch(_){}}
+          if(!j||!j.etag){fail=fail||(r?this._putFail(r.status):{ok:false,reason:'network'});return}
+          parts[i]={partNumber:i+1,etag:j.etag};sent+=chunk.size;
+          if(onProgress){try{onProgress(sent,blob.size)}catch(_){}}
+        }
+      };
+      await Promise.all(Array.from({length:Math.min(this._MPU_PARALLEL,total)},worker));
+      if(!fail){
+        const r=await call('POST',url+'?mpu=complete'+q,JSON.stringify({parts}),'application/json',3);
+        if(r&&r.ok)return {ok:true};
+        /* まとめ終わったのに返事だけ届かなかった場合がある → 実物の大きさを見て確かめる */
+        const lm=await this.listMeta(key,opts);
+        const nm=key.split('/').pop();
+        if(lm.ok&&lm.objects.some(o=>o.name===nm&&o.size===blob.size))return {ok:true};
+        fail=r?this._putFail(r.status):{ok:false,reason:'network'};
+      }
+      try{await this._fetchUrl('DELETE',url+'?mpu=abort'+q)}catch(_){} /* 送りかけを片付ける（失敗しても R2 が 7 日で消す） */
+      return fail;
+    },
+    /* 条件付き JSON 保存。etag は getJsonEx で読んだときの値。読んだ後に他の人が書いていたら書かずに 'conflict' を返す。
+       etag が無い（古い Worker は返さない）ときは従来どおりの無条件の保存。戻り値：true／false／'conflict' */
+    async putJsonCond(key,obj,etag,opts){
+      try{
+        const url=await this._urlFor('object',key,opts);
+        const r=await this._fetchUrl('PUT',url,JSON.stringify(obj,null,2),'application/json',etag?{'if-match':etag}:null);
+        if(r.status===412)return 'conflict';
+        return r.ok;
+      }catch(_){return false}
     },
     async del(key,opts){
       try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('DELETE',url);return r.ok||r.status===404}catch(_){return false}
@@ -2465,7 +2534,7 @@ const storage={
       try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('GET',url);
         if(r.status===404)return {ok:true,missing:true,data:null};
         if(!r.ok)return {ok:false,status:r.status};
-        return {ok:true,missing:false,data:await r.json()};
+        return {ok:true,missing:false,data:await r.json(),etag:r.headers.get('etag')||null};
       }catch(e){return {ok:false,error:String(e&&e.message||e)}}
     },
     async listByPrefix(prefix,opts){
@@ -2473,6 +2542,24 @@ const storage={
          `projects/<pid>/...` 形式を前提にしている。以前はそのまま返していたため tid が解決できず、
          R2 プロジェクトの資料（reference items）が保存できるのに一切読み込めなかった。先頭の tenants/<tid>/ を外す。 */
       try{const url=await this._urlFor('list',prefix,opts);const r=await this._fetchUrl('GET',url);if(!r.ok)return [];const j=await r.json();return Array.isArray(j&&j.objects)?j.objects.map(o=>String(o.key||'').replace(/^tenants\/[^/]+\//,'')):[]}catch(_){return []}
+    },
+    /* 一覧を「名前・大きさ・更新時刻」つきで返す：{ok, objects:[{name,size,uploaded}], complete}。
+       ok:false＝読めなかった（「0 件」と区別する）。complete:false＝1,000 件を超え、続きを取れない古い Worker。 */
+    async listMeta(prefix,opts){
+      const out=[];let cursor=null;
+      try{
+        const base=await this._urlFor('list',prefix,opts);
+        for(let i=0;i<50;i++){
+          const r=await this._fetchUrl('GET',base+(cursor?'?cursor='+encodeURIComponent(cursor):''));
+          if(!r.ok)return {ok:false,objects:[],complete:false};
+          const j=await r.json();
+          for(const o of ((j&&j.objects)||[]))if(o&&o.key)out.push({name:String(o.key).split('/').pop(),size:Number(o.size)||0,uploaded:String(o.uploaded||'')});
+          if(!j||!j.truncated)return {ok:true,objects:out,complete:true};
+          if(!j.cursor)return {ok:true,objects:out,complete:false};
+          cursor=j.cursor;
+        }
+        return {ok:true,objects:out,complete:false};
+      }catch(_){return {ok:false,objects:[],complete:false}}
     },
     async purge(pid,opts){
       try{const url=await this._urlFor('purge','projects/'+pid+'/',{pid,...(opts||{})});const r=await this._fetchUrl('DELETE',url);return r.ok}catch(_){return false}
@@ -2486,6 +2573,8 @@ const storage={
       const obj={owner:String(owner||'').toLowerCase(),members:(members||[]).map(x=>String(x||'').toLowerCase()).filter(Boolean),updatedAt:nowIso()};
       /* 重複除去 */
       obj.members=Array.from(new Set(obj.members));
+      /* opts.etag を渡すと条件付き保存（戻り値に 'conflict' が加わる） */
+      if(opts&&opts.etag)return await this.putJsonCond('projects/'+pid+'/_access.json',obj,opts.etag,{pid,...opts});
       return await this.putJson('projects/'+pid+'/_access.json',obj,{pid,...(opts||{})});
     },
     /* 自分がメンバーとして参加できる R2 プロジェクト一覧を取得。
@@ -2814,6 +2903,9 @@ const storage={
        修正：disk 上の status/ ディレクトリを列挙して、実在する全ファイルを読み込み、
        中身の shotId フィールド（＝実際の node.id）で parsed.nodes とマッチさせる。 */
     const files=await this.listAllStatusFiles(pid);
+    /* R2：一覧や中身を読めなかったショットの印（true＝全部／has(id)）。取り込み側はこのショットの status を触らない
+       （読めないまま骨格の控えの値で同期すると、画面が古い値に戻るため） */
+    try{Object.defineProperty(parsed,'_stErr',{value:this._statusListErr[pid]||null,enumerable:false,configurable:true,writable:true})}catch(_){}
     if(!files||!files.length)return;
     const nodeMap=new Map();
     for(const n of (parsed.nodes||[]))if(n&&n.id)nodeMap.set(n.id,n);
@@ -2857,13 +2949,29 @@ const storage={
       for(const n of names.slice(0,names.length-keep)){try{await ph.removeEntry(n)}catch(_){}}
     }catch(_){}
   },
-  async saveProject(id,data){
+  /* R2 の骨格（laycat.project.json）を、保存直前の合流用に読む：{ok, missing, data, etag}。
+     ok:false＝読めない・復号できない（保存側は書かずに再試行する） */
+  async _readSkeletonR2(id){
+    const g=await this._r2.getJsonEx('projects/'+id+'/'+this._projFileName,{pid:id});
+    if(!g.ok||g.missing||!g.data)return {ok:g.ok,missing:!!g.missing,data:null,etag:null};
+    if(!g.data.enc)return {ok:true,missing:false,data:g.data,etag:g.etag||null};
+    const key=projKey(id);if(!key)return {ok:false};
+    try{
+      const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv:_unhex(g.data.iv)},key,_unb64(g.data.ct));
+      const d=JSON.parse(new TextDecoder().decode(buf));
+      if(g.data._rev!=null)d._rev=g.data._rev;
+      return {ok:true,missing:false,data:d,etag:g.etag||null};
+    }catch(_){return {ok:false}}
+  },
+  /* opts.etag（R2 のみ）：読んだときから変わっていなければ書く。変わっていたら 'conflict' を返す */
+  async saveProject(id,data,opts){
     /* 暗号化プロジェクトは封筒に変換してから書き込む（鍵が無ければ保存しない＝上書き防止） */
     let out=data;const rev=(data&&data._rev)|0;
     if(projectIsEncrypted(id)){out=await encryptProjectData(id,data);if(!out)return false;if(rev)out._rev=rev; /* 楽観ロック用に封筒外に露出 */ }
     if(this._backend(id)==='r2'){
       if(!this._r2.endpoint()){toast('R2 endpoint 未設定のため保存できません');return false}
-      const ok=await this._r2.putJson('projects/'+id+'/'+this._projFileName,out);
+      const ok=await this._r2.putJsonCond('projects/'+id+'/'+this._projFileName,out,opts&&opts.etag,{pid:id});
+      if(ok==='conflict')return ok;
       if(!ok)toast('R2 へのプロジェクト保存に失敗しました（ネットワーク・認証を確認）');
       return ok;
     }
@@ -3038,7 +3146,10 @@ const storage={
       const rr=await this._r2.getJsonEx('projects/'+pid+'/'+dirName+'/'+id+'.json');
       if(!rr.ok){mark(true);return null}
       if(rr.missing||!rr.data){mark(false);return null}
-      return await dec(rr.data);
+      const d=await dec(rr.data);
+      /* 条件付き保存（同時書き込みの検知）用。読んだ内容と必ず対になるよう、返す物自体に添える（列挙されない＝JSON には出ない） */
+      if(d&&rr.etag){try{Object.defineProperty(d,'_etag',{value:rr.etag,enumerable:false,configurable:true})}catch(_){}}
+      return d;
     }
     const ph=await this.projRoot(pid);if(!ph){mark(true);return null}
     let txt;
@@ -3063,13 +3174,14 @@ const storage={
   async loadSubmit(pid,sid){
     return await this._loadSplitFile(pid,'submits',sid,'submit',decryptSubmit);
   },
-  async saveSubmit(pid,sid,data){
+  /* opts.etag（R2 のみ）：読んだときから変わっていなければ書く。変わっていたら 'conflict' を返す（saveShot も同じ） */
+  async saveSubmit(pid,sid,data,opts){
     /* 暗号化プロジェクトのサブミットも暗号化。_rev は封筒の外に露出（楽観ロックのため） */
     let out=data;const rev=(data&&data._rev)|0;
     if(projectIsEncrypted(pid)){out=await encryptSubmit(pid,data);if(!out)return false;if(rev)out._rev=rev}
     if(this._backend(pid)==='r2'){
       if(!this._r2.endpoint())return false;
-      return await this._r2.putJson('projects/'+pid+'/submits/'+sid+'.json',out);
+      return await this._r2.putJsonCond('projects/'+pid+'/submits/'+sid+'.json',out,opts&&opts.etag);
     }
     const ph=await this.projRoot(pid);if(!ph)return false;
     try{
@@ -3098,12 +3210,12 @@ const storage={
   async loadShot(pid,sid){
     return await this._loadSplitFile(pid,'shots',sid,'shot',decryptShot);
   },
-  async saveShot(pid,sid,data){
+  async saveShot(pid,sid,data,opts){
     let out=data;const rev=(data&&data._rev)|0;
     if(projectIsEncrypted(pid)){out=await encryptShot(pid,data);if(!out)return false;if(rev)out._rev=rev}
     if(this._backend(pid)==='r2'){
       if(!this._r2.endpoint())return false;
-      return await this._r2.putJson('projects/'+pid+'/shots/'+sid+'.json',out);
+      return await this._r2.putJsonCond('projects/'+pid+'/shots/'+sid+'.json',out,opts&&opts.etag);
     }
     const ph=await this.projRoot(pid);if(!ph)return false;
     try{
@@ -3129,16 +3241,24 @@ const storage={
      【設計意図】ステータスは shot ファイルから物理的に切り出し、3-way マージ経路の外で
      管理する。書き込みは `setStatus()` ヘルパ経由のみ、読み込みは load 時に override。
      マージロジックが status を触れない構造にすることで巻き戻り事故の再発余地を絶つ。
-     R2 は本 MVP では未対応（null/false を返して呼び出し側で v:4 inline にフォールバック）。
+     【v.2026.12.14.002】R2 も同じ `status/{sid}.json` を使う（以前は骨格 laycat.project.json の中だけにあり、
+     他の人が別のショットを保存しただけで古い値に戻っていた。pmboard は R2 でも status/ を見るので食い違ってもいた）。
+     ファイルがまだ無いショットは骨格の値をそのまま使う（一括の書き出しはしない。次に変更したショットから作られる）。
+     暗号化プロジェクトの R2 では、ステータスも封筒に入れる（以前は暗号化された骨格の中にあったため、平文に落とさない）。
      ファイル形式：{v:1, shotId, status, updatedAt, updatedBy, source, history:[], _rev} */
   async loadStatus(pid,sid){
-    if(this._backend(pid)==='r2')return null; /* R2 未対応：inline status（v:4）にフォールバック */
+    if(this._backend(pid)==='r2')return await this._loadSplitFile(pid,'status',sid,'status',decryptShot);
     /* 【全解析修正】「無い」と「読めなかった」を区別する（_loadSplitFile と共通）。以前は読めなかった時も null で、
        setStatus が「ファイル無し」とみなして history を空にして上書きしていた。読めなかった時は _writeStatusFile が書かずに再試行する。 */
     return await this._loadSplitFile(pid,'status',sid,'status',null);
   },
-  async saveStatus(pid,sid,data){
-    if(this._backend(pid)==='r2')return false; /* R2 未対応 */
+  async saveStatus(pid,sid,data,opts){
+    if(this._backend(pid)==='r2'){
+      if(!this._r2.endpoint())return false;
+      let out=data;
+      if(projectIsEncrypted(pid)){out=await encryptShot(pid,data);if(!out)return false;out.kind='status';out.shotId=sid;if(data&&data._rev)out._rev=data._rev}
+      return await this._r2.putJsonCond('projects/'+pid+'/status/'+sid+'.json',out,opts&&opts.etag); /* etag を渡すと 'conflict' があり得る */
+    }
     const ph=await this.projRoot(pid);if(!ph)return false;
     try{
       await this._write(()=>this._subdir('status',ph,true),sid+'.json',JSON.stringify(data,null,2));
@@ -3146,13 +3266,14 @@ const storage={
     }catch(_){return false}
   },
   async delStatus(pid,sid){
-    if(this._backend(pid)==='r2')return;
+    if(this._backend(pid)==='r2'){try{await this._r2.del('projects/'+pid+'/status/'+sid+'.json')}catch(_){}return}
     const ph=await this.projRoot(pid);if(!ph)return;
     try{const dir=await ph.getDirectoryHandle('status');await dir.removeEntry(sid+'.json')}catch(_){}
   },
   async loadAllStatuses(pid,ids){
     if(!Array.isArray(ids)||!ids.length)return [];
-    if(this._backend(pid)==='r2')return [];
+    /* R2：無いファイルを 1 件ずつ取りに行かない（一覧にあるものだけ読む） */
+    if(this._backend(pid)==='r2'){const want=new Set(ids);return (await this.listAllStatusFiles(pid)).filter(f=>want.has(f.shotId))}
     const list=await Promise.all(ids.map(id=>this.loadStatus(pid,id)));
     return list.filter(x=>x&&x.shotId);
   },
@@ -3163,8 +3284,35 @@ const storage={
      このヘルパで disk 上に実在する status.json を全部読めば、
      どの node id で書かれていても漏れなく hydrate に反映できる。 */
   _statusFileCache:{}, /* pid → Map(ファイル名 → {sig:'更新時刻:サイズ', txt}) */
+  _statusListErr:{}, /* R2 のみ：pid → null（全部読めた）／true（一覧を読めない）／has(shotId) を持つもの（読めなかったショット） */
+  async _listAllStatusFilesR2(pid){
+    const dir='projects/'+pid+'/status/';
+    const r=await this._r2.listMeta(dir,{pid});
+    if(!r.ok){this._statusListErr[pid]=true;return []}
+    /* 更新時刻と大きさが前回と同じファイルは読み直さない（一覧 1 回＋変わったファイルだけ） */
+    const cache=(this._statusFileCache[pid]=this._statusFileCache[pid]||new Map());
+    const valid=r.objects.filter(o=>/^[A-Za-z0-9_-]+\.json$/.test(o.name));
+    const bad=new Set();
+    const files=await Promise.all(valid.map(async o=>{
+      const sid=o.name.replace(/\.json$/,''),sig=o.uploaded+':'+o.size;
+      const hit=cache.get(o.name);
+      if(hit&&hit.sig===sig)return hit.j;
+      const g=await this._r2.getJsonEx(dir+o.name,{pid});
+      if(!g.ok){bad.add(sid);cache.delete(o.name);return null}
+      let j=g.data;
+      if(j&&j.enc)j=await decryptShot(pid,j);
+      if(!j&&!g.missing){bad.add(sid);return null}
+      if(!j||j.shotId!==sid)return null;
+      cache.set(o.name,{sig,j});
+      return j;
+    }));
+    const live=new Set(valid.map(o=>o.name));
+    if(r.complete){for(const k of [...cache.keys()])if(!live.has(k))cache.delete(k)}
+    this._statusListErr[pid]=(bad.size||!r.complete)?{has:sid=>bad.has(sid)||(!r.complete&&!live.has(sid+'.json'))}:null;
+    return files.filter(Boolean);
+  },
   async listAllStatusFiles(pid){
-    if(this._backend(pid)==='r2')return [];
+    if(this._backend(pid)==='r2')return await this._listAllStatusFilesR2(pid);
     const ph=await this.projRoot(pid);if(!ph)return [];
     try{
       const dir=await ph.getDirectoryHandle('status');
@@ -3284,8 +3432,17 @@ const storage={
         if(!this._r2.endpoint()){toast('R2 endpoint 未設定のためアップロードできません');return null}
         const key='projects/'+opts.projectId+'/'+sub+'/'+fn;
         const ct=(blob&&blob.type)||'application/octet-stream';
-        const ok=await this._r2.put(key,blob,ct);
-        if(!ok){toast('R2 へのアップロードに失敗しました（ネットワーク・認証を確認）');return null}
+        const r=await this._r2.putEx(key,blob,ct,{onProgress:opts.onProgress});
+        if(!r.ok){
+          const mb=Math.round(((blob&&blob.size)||0)/1048576);
+          const msg=r.reason==='needs-update'?'このファイルは '+mb+'MB あります。いまの R2 サーバーは 100MB までしか受け取れないため、送れませんでした（サーバーの更新が必要です。運営に連絡してください）'
+            :r.reason==='over-limit'?'ファイルが大きすぎるため送れませんでした（'+mb+'MB'+(r.limit?'・上限 '+Math.round(r.limit/1048576)+'MB':'')+'）'
+            :r.reason==='auth'?'R2 に保存する権限がありません。ログインし直すか、プロジェクトのオーナーに確認してください'
+            :r.reason==='network'?'R2 へのアップロードに失敗しました。通信を確認して、もう一度お試しください'
+            :'R2 へのアップロードに失敗しました（サーバーの応答 '+(r.status||'なし')+'）。少し待って、もう一度お試しください';
+          this._lastPutFail={pid:opts.projectId,at:Date.now(),msg};
+          toastIn(document,msg,7000);return null;
+        }
         return 'r2:'+opts.projectId+'|'+sub+'/'+fn;
       }
       const ph=await this.projRoot(opts.projectId);if(ph){
@@ -3295,6 +3452,9 @@ const storage={
     }
     return null;
   },
+  /* 直前の R2 アップロード失敗の理由（呼び出し側が「フォルダを確認」という的外れな案内を重ねないため）。無ければ null */
+  _lastPutFail:null,
+  recentPutFail(pid){const f=this._lastPutFail;return (f&&f.pid===pid&&Date.now()-f.at<15000)?f.msg:null},
   _parseRef(ref){if(ref.startsWith('r2:')){const i=ref.indexOf('|');return{proj:ref.slice(3,i),path:ref.slice(i+1),backend:'r2'}}if(ref.startsWith('p:')){const i=ref.indexOf('|');return{proj:ref.slice(2,i),path:ref.slice(i+1),backend:'folder'}}return{proj:null,path:ref,backend:'folder'}},
   async _fileHandle(ref,create){const {proj,path}=this._parseRef(ref);const parts=path.split('/');const fn=parts.pop();let root=this.rootHandle;if(proj){root=await this.projRoot(proj);if(!root)return null}if(!root)return null;let dir=root;for(const p of parts)if(p)dir=await dir.getDirectoryHandle(p,{create:create===true});return{dir,fn};},
   async delMedia(ref){if(!ref)return;try{if(ref.startsWith('idb:'))await idbDel('blobs',ref.slice(4));else if(ref.startsWith('r2:')){const {proj,path}=this._parseRef(ref);await this._r2.del('projects/'+proj+'/'+path)}else{const h=await this._fileHandle(ref);if(h)await h.dir.removeEntry(h.fn)}}catch(e){}const u=this.urlCache.get(ref);if(u){URL.revokeObjectURL(u);this.urlCache.delete(ref)}},
@@ -3512,7 +3672,7 @@ window._showStatusAudit=async function(pid,limit){
      node: 対象ショットノード
      newStatus: 新しい status ID（null/undefined/'' で未着手＝キー削除）
      source: 'ui' | 'upload' | 'submit' | 'migrate'（既定は 'ui'）
-   R2 プロジェクトでは saveStatus が false を返し、node.status inline のみ更新される（v:4 互換）。 */
+   フォルダ・R2 とも同じファイルに書く（R2 は v.2026.12.14.002 から）。 */
 async function setStatus(node,newStatus,source){
   if(!node||!node.id)return false;
   const pid=rootOfId(node);
@@ -3525,24 +3685,44 @@ async function setStatus(node,newStatus,source){
   else node.status=nxt;
   /* 【監査ログ】setStatus 経由の変更は「source: ui/upload/submit/migrate」で記録 */
   _logStatusChange(pid,sid,prev,nxt,'setStatus:'+(source||'ui'));
-  /* status.json 更新。R2 は status ファイル未対応（骨格 laycat.project.json の inline status のみ）、
-     フォルダ未設定のプロジェクトも書き先が無いので対象外（従来も saveStatus が false で何もしていなかった）。 */
-  if(storage._backend(pid)==='r2')return true;
-  try{if(!(await storage.hasFolderConfigured(pid)))return true}catch(_){return true}
+  /* status.json 更新（フォルダ・R2 とも）。保存先が未設定のプロジェクトは書き先が無いので対象外。 */
+  try{if(!(await storage.hasStorageConfigured(pid)))return true}catch(_){return true}
   /* v.035：保存失敗を黙って捨てない。失敗したら利用者に知らせ、status/{sid}.json だけを自動で再試行する。
      再試行待ちの間は refreshFromFolders がこのショットの status を古いディスク値で上書きしない（_statusRetry ガード）。 */
   const job={pid,sid,prev,nxt,source:source||'ui',ts:nowIso(),me:((authUser&&authUser.email)||'')||null,baseRev:null,tries:0};
   const key=pid+':'+sid;
-  const r=await _writeStatusFile(job);
+  let r=false;
+  if(_freezeOnSave(pid)){
+    /* 同じショットを続けて変えたときは 1 件ずつ順に書く（前の書き込みが後から届いて古い値に戻る・履歴が欠けるのを防ぐ） */
+    _statusTouch.set(key,Infinity); /* 書き込み中 */
+    const run=(_statusChain.get(key)||Promise.resolve()).then(()=>_writeStatusFile(job)).catch(()=>false);
+    _statusChain.set(key,run);
+    r=await run;
+    if(_statusChain.get(key)===run){_statusChain.delete(key);_statusTouch.set(key,Date.now())} /* 後に続く書き込みが無いときだけ */
+    else if(r!==true)return true; /* この後に新しい変更が控えている → 古い変更は再試行しない */
+  }else r=await _writeStatusFile(job);
   if(r===true){_statusRetry.delete(key);_v5StatusShots.add(key);}
   else _queueStatusRetry(job);
   return true;
 }
+/* この端末で最後にステータスを変えた時刻（pid:sid → ms。書き込み中は Infinity）。
+   それより前に読み始めた取り込みの内容は、自分の変更より古いかもしれないので使わない */
+const _statusTouch=new Map();
+const _statusChain=new Map(); /* pid:sid → いま最後尾の書き込み */
 /* v.035：status/{sid}.json の書き込み本体（setStatus と再試行で共用）。
    戻り値：true＝保存できた／false＝失敗／'superseded'＝再試行までの間に他の人が同じショットの status を書いた
    （その場合は自分の古い変更で上書きせず、相手の値を優先する）。
    書き込み境界：status/{sid}.json のみ（persist は呼ばない）。 */
 async function _writeStatusFile(job){
+  /* R2：読んでから書くまでの間に他の人が同じショットを変えていたら、読み直して履歴をつなぐ */
+  for(let i=0;i<6;i++){
+    if(i)await new Promise(r=>setTimeout(r,60+Math.random()*150*i));
+    const r=await _writeStatusFile1(job);
+    if(r!=='conflict')return r;
+  }
+  return false;
+}
+async function _writeStatusFile1(job){
   try{
     const existing=await storage.loadStatus(job.pid,job.sid);
     /* 【全解析修正】既存の status ファイルが読めなかったときは書かない（history を消さない）。呼び出し側が再試行する */
@@ -3554,13 +3734,16 @@ async function _writeStatusFile(job){
       if(existing.updatedAt===job.ts&&existing.updatedBy===job.me&&(existing.status==null?null:existing.status)===job.nxt)return true;
       /* 待っている間に他の人が書いた（_rev が進んでいる）→ 相手を優先 */
       if(job.baseRev!=null&&(existing._rev|0)>job.baseRev)return 'superseded';
+      /* 最初に読めなかった（通信断など）ときは baseRev が分からない → 自分の変更より後に書かれていれば相手を優先 */
+      if(job.baseRev==null&&_freezeOnSave(job.pid)&&String(existing.updatedAt||'')>job.ts)return 'superseded';
     }
     const history=Array.isArray(existing&&existing.history)?existing.history.slice():[];
     /* 履歴は変化があった時だけ append（同値上書きは記録しない） */
     if(job.prev!==job.nxt)history.push({ts:job.ts,by:job.me,from:job.prev,to:job.nxt,source:job.source});
     const _rev=((existing&&existing._rev)|0)+1;
     const file={v:1,shotId:job.sid,status:job.nxt,updatedAt:job.ts,updatedBy:job.me,source:job.source,history,_rev};
-    const ok=await storage.saveStatus(job.pid,job.sid,file);
+    const ok=await storage.saveStatus(job.pid,job.sid,file,{etag:existing&&existing._etag});
+    if(ok==='conflict')return ok;
     return ok!==false;
   }catch(e){try{console.warn('[laycat] setStatus: saveStatus failed',{pid:job.pid,sid:job.sid,e})}catch(_){}return false}
 }
@@ -3578,7 +3761,7 @@ function _queueStatusRetry(job){
       _statusFailToastTimer=null;
       const names=[..._statusFailNames];_statusFailNames.clear();
       const list=names.slice(0,5).join('、')+(names.length>5?' ほか '+(names.length-5)+' 件':'');
-      toastIn(document,'⚠ ステータスを保存できませんでした（'+list+'）。自動で再試行します。続く場合はフォルダの接続を確認してください',7000);
+      toastIn(document,'⚠ ステータスを保存できませんでした（'+list+'）。自動で再試行します。続く場合は保存先への接続を確認してください',7000);
     },400);
   }
   _scheduleStatusRetry();
@@ -3601,7 +3784,7 @@ async function _runStatusRetry(){
     job.tries=(job.tries|0)+1;
     const r=await _writeStatusFile(job);
     if(_statusRetry.get(key)!==job)continue; /* 待っている間に新しい変更が来た */
-    if(r===true){_statusRetry.delete(key);_v5StatusShots.add(key);saved++;}
+    if(r===true){_statusTouch.set(key,Date.now());_statusRetry.delete(key);_v5StatusShots.add(key);saved++;}
     else if(r==='superseded'){_statusRetry.delete(key);superseded.push(n.name||job.sid);}
   }
   if(saved)toast('ステータスを保存しました（再試行 '+saved+' 件）');
@@ -4109,13 +4292,16 @@ function _noteUnreadableFile(pid,kind,id){
   try{_lastShotFailToastAt=now;_unsavedToastAt=now}catch(_){}
   try{toastIn(document,'⚠ 一部の'+(kind==='submit'?'サブミット':'ショット')+'ファイルを読み込めなかったため、保存を保留しました（自動で再試行します）。続く場合はフォルダ・接続を確認してください',7000)}catch(_){}
 }
-async function _shotSaveGuardWarn(pid,sid,newFile){
+async function _shotSaveGuardWarn(pid,sid,newFile,preRead){
   /* A：既存 shot.json に versions がある review が、新ペイロードで空／消失している場合を検出。
      戻り値：{ok:true} なら通す、{ok:false, warnings:[...]} なら書込みを拒否する。
      v.045：ユーザーによる版の削除は `node._vtomb`（version tombstone）に記録される。
      old にあって new に無い版がすべて tombstone に含まれていれば「意図的な削除」なので通す。
      tombstone に無い版が消えている場合のみ「事故」として拒否する。 */
-  let existing=null;try{existing=await storage.loadShot(pid,sid)}catch(_){}
+  /* R2 は直前に読んだ内容（preRead）と比べる。その後に他の人が書いていれば、条件付き保存が断って読み直す */
+  let existing=null;
+  if(preRead!==undefined)existing=preRead;
+  else{try{existing=await storage.loadShot(pid,sid)}catch(_){}}
   if(!existing||!Array.isArray(existing.nodes))return {ok:true};
   const newNodes=Array.isArray(newFile&&newFile.nodes)?newFile.nodes:[];
   const warnings=[];
@@ -4148,6 +4334,7 @@ async function _shotSaveBackup(pid,sid){
   /* B：書込み前の一世代バックアップ。shots/backup/{sid}.bak.json に最新の "書き込む直前" 状態を保存。
      1 shot 1 ファイル（毎回上書き）で容量は増えない。事故が起きた場合、この .bak.json を shots/{sid}.json に
      手動リネーム／コピーすれば直前の状態に戻せる。ベストエフォート（失敗しても save 本体は続行）。 */
+  if(storage._backend(pid)==='r2')return; /* R2 には退避先が無い（以前は読むだけ読んで何もしていなかった） */
   try{
     const existing=await storage.loadShot(pid,sid);
     if(!existing)return;
@@ -4155,10 +4342,35 @@ async function _shotSaveBackup(pid,sid){
     await storage._write(()=>storage._subdir('shots/backup',ph,true),sid+'.bak.json',JSON.stringify(existing,null,2));
   }catch(_){}
 }
-async function _saveShotWithLock(pid,sid,fileBody){
+/* 【保存の通信中にした操作が残らない問題の修正・v.2026.12.14.002】
+   以前は、保存が終わった時点の画面の内容を「保存済み」として記録していたため、読み書きの通信中（R2 で 0.3〜1 秒）に
+   次の操作をすると、その変更は書かれていないのに保存済み扱いになり、同じショットを次に変えるまでサーバーに残らなかった
+   （その前にタブを閉じると消える）。→ 書く直前の内容を固定し、実際に書いたものだけを「保存済み」と記録する。
+   いまは R2 だけ有効。NAS（フォルダ）でも同じ問題が起きるので、有効にするときはここを return true にする。
+   この判定で一緒に切り替わるもの：ステータスを 1 件ずつ順に書く（setStatus）／通信断のあとの再試行で他の人の新しい
+   ステータスを上書きしない（_writeStatusFile1）／旧形式（v<4）のプロジェクトを最初に保存するとき全ショットを書き出す（seedProjBaseline）。 */
+function _freezeOnSave(pid){return storage._backend(pid)==='r2'}
+/* いまの画面の内容から、ショット（＋直下の工程）の全項目を固定して取り出す：{fp（status を除いた保存基準）, nodes（status 込みの写し）}。無ければ null */
+function _snapShot(pid,sid){
+  const fp=_shotFileJsonForBaseline(pid,sid);if(!fp)return null;
+  const n=DB.nodes.find(x=>x&&x.id===sid);
+  return {fp,nodes:JSON.parse(JSON.stringify([n,...DB.nodes.filter(x=>x&&x.parentId===sid)]))};
+}
+/* R2：読んでから書くまでの間に他の人が同じファイルを書いていたら（'conflict'）、読み直して合流からやり直す */
+async function _retryOnConflict(fn){
+  for(let i=0;i<8;i++){
+    if(i)await new Promise(r=>setTimeout(r,60+Math.random()*200*i));
+    const r=await fn();
+    if(!(r&&r.conflict))return r;
+  }
+  return {ok:false,merged:false,body:null};
+}
+async function _saveShotWithLock(pid,sid,fileBody){return await _retryOnConflict(()=>_saveShotWithLock1(pid,sid,fileBody))}
+async function _saveShotWithLock1(pid,sid,fileBody){
   const bucket=_revBucket(pid).shots;
   const knownRev=bucket[sid]|0;
   let remote=null;try{remote=await storage.loadShot(pid,sid)}catch(_){}
+  const _isR2=storage._backend(pid)==='r2',_etag=(_isR2&&remote&&remote._etag)||null,_remoteRaw=remote;
   /* 【全解析修正】既存の shot ファイルが「読めなかった」ときは書かない（マージできないまま骨格で上書きしないため）。
      saveProjectSplit はこれを失敗として扱い、project.json と baseline も更新しない。次回の保存で再試行される。 */
   if(!remote&&storage._readFailed(pid,'shot',sid)){
@@ -4180,6 +4392,9 @@ async function _saveShotWithLock(pid,sid,fileBody){
   const _mw=(_myShotWrite[pid]||{})[sid];
   const collided=!!(remote&&_mw&&remoteRev===_mw.rev&&remote._w!==_mw.w);
   if(collided){try{console.warn('[laycat] _saveShotWithLock: same-rev collision detected, 3-way merge',{pid,sid,rev:remoteRev})}catch(_){}}
+  /* ここまでの読み込み中に手元で変わった分も含めて書く（ここから書き込みの内容を固定するまで await しない） */
+  const _freeze=_freezeOnSave(pid);
+  if(_freeze){const _cur=_shotFileJsonForBaseline(pid,sid);if(_cur)fileBody=JSON.parse(_cur)}
   let outNodes=fileBody.nodes;let merged=false;
   if(remote&&(remoteRev>knownRev||collided)){
     /* Phase 3+：proper 3-way マージ。baseline は最後に自分が観測した shot ファイル JSON。
@@ -4197,7 +4412,8 @@ async function _saveShotWithLock(pid,sid,fileBody){
   }
   const nextRev=Math.max(knownRev,remoteRev)+1;
   const myW=_newWriteId();
-  const out={v:1,shotId:sid,nodes:outNodes,_rev:nextRev,_w:myW};
+  const out={v:1,shotId:sid,nodes:_freeze?JSON.parse(JSON.stringify(outNodes)):outNodes,_rev:nextRev,_w:myW};
+  const _snap0=_freeze?_snapShot(pid,sid):null; /* この時点の画面の内容＝いま書くもの。以降の変更は次の保存で書く */
   /* 次の衝突判定の基準：この書き込みが元にしたファイルの内容（status を除いた形） */
   let _baseForNext=null;
   try{if(remote&&Array.isArray(remote.nodes)){const _sS=n=>{const c=Object.assign({},n);if('status' in c)delete c.status;return c};_baseForNext=JSON.stringify({v:1,shotId:sid,nodes:remote.nodes.map(_sS)})}}catch(_){_baseForNext=null}
@@ -4206,7 +4422,7 @@ async function _saveShotWithLock(pid,sid,fileBody){
      `window._bypassShotGuard=true` を立ててガードをスルーする。 */
   if(!window._bypassShotGuard){
     try{
-      const guard=await _shotSaveGuardWarn(pid,sid,out);
+      const guard=await _shotSaveGuardWarn(pid,sid,out,_isR2?_remoteRaw:undefined);
       if(!guard.ok){
         try{console.error('[laycat] _saveShotWithLock GUARD: refusing save that would lose versions',{pid,sid,warnings:guard.warnings})}catch(_){}
         try{toast('shot.json 書込みガード発動：versions が失われる保存を拒否しました（コンソール確認）',5000)}catch(_){}
@@ -4216,15 +4432,18 @@ async function _saveShotWithLock(pid,sid,fileBody){
   }
   /* v.033 バックアップ（B）：書込み直前の状態を shots/backup/{sid}.bak.json に退避 */
   try{await _shotSaveBackup(pid,sid)}catch(_){}
-  const ok=await storage.saveShot(pid,sid,out);
+  const ok=await storage.saveShot(pid,sid,out,{etag:_etag});
+  if(ok==='conflict')return {ok:false,conflict:true,merged:false,body:null};
   if(ok!==false){bucket[sid]=nextRev;(_myShotWrite[pid]=_myShotWrite[pid]||{})[sid]={rev:nextRev,w:myW,base:_baseForNext}}
-  return {ok:ok!==false,merged,collided,body:{v:1,shotId:sid,nodes:outNodes}};
+  return {ok:ok!==false,merged,collided,body:{v:1,shotId:sid,nodes:outNodes},snap:_snap0};
 }
 /* Phase 3：楽観ロック付きサブミット保存。サブミットは通常 append-only なので相手優先＋自分の追加 items を注入。 */
-async function _saveSubmitWithLock(pid,sid,submit){
+async function _saveSubmitWithLock(pid,sid,submit){return await _retryOnConflict(()=>_saveSubmitWithLock1(pid,sid,submit))}
+async function _saveSubmitWithLock1(pid,sid,submit){
   const bucket=_revBucket(pid).submits;
   const knownRev=bucket[sid]|0;
   let remote=null;try{remote=await storage.loadSubmit(pid,sid)}catch(_){}
+  const _etag=(storage._backend(pid)==='r2'&&remote&&remote._etag)||null;
   /* 【全解析修正】既存の submit ファイルが読めなかったときは書かない（ショットと同じ理由） */
   if(!remote&&storage._readFailed(pid,'submit',sid)){
     try{console.warn('[laycat] _saveSubmitWithLock: submit file unreadable, save postponed',{pid,sid})}catch(_){}
@@ -4236,6 +4455,7 @@ async function _saveSubmitWithLock(pid,sid,submit){
   const _mw=(_mySubWrite[pid]||{})[sid];
   const collided=!!(remote&&_mw&&remoteRev===_mw.rev&&remote._w!==_mw.w);
   if(collided){try{console.warn('[laycat] _saveSubmitWithLock: same-rev collision detected, merge',{pid,sid,rev:remoteRev})}catch(_){}}
+  if(_freezeOnSave(pid)){const _live=(DB.submits||[]).find(x=>x&&x.id===sid);if(_live)submit=JSON.parse(JSON.stringify(_live))} /* 読み込み中に手元で変わった分も含める */
   let outSub=submit;let merged=false;
   if(remote&&(remoteRev>knownRev||collided)){
     const base=JSON.parse(JSON.stringify(remote));delete base._rev;delete base._w;
@@ -4245,10 +4465,12 @@ async function _saveSubmitWithLock(pid,sid,submit){
   }
   const nextRev=Math.max(knownRev,remoteRev)+1;
   const myW=_newWriteId();
-  const out=Object.assign({},outSub,{_rev:nextRev,_w:myW});
-  const ok=await storage.saveSubmit(pid,sid,out);
+  const _freeze=_freezeOnSave(pid),_fp0=_freeze?_submitFp(outSub):null; /* 実際に書く内容の指紋（書いている間の変更を保存済みにしない） */
+  const out=Object.assign({},_freeze?JSON.parse(JSON.stringify(outSub)):outSub,{_rev:nextRev,_w:myW});
+  const ok=await storage.saveSubmit(pid,sid,out,{etag:_etag});
+  if(ok==='conflict')return {ok:false,conflict:true,merged:false};
   if(ok!==false){bucket[sid]=nextRev;(_mySubWrite[pid]=_mySubWrite[pid]||{})[sid]={rev:nextRev,w:myW}}
-  return {ok:ok!==false,merged,body:Object.assign({},outSub,{_rev:undefined})};
+  return {ok:ok!==false,merged,body:Object.assign({},outSub,{_rev:undefined}),fp:_fp0};
 }
 /* Phase 1+2：project.json を "meta（骨格 nodes + shotIds + submitIds）" と
    "shots/<id>.json（ショット + task 群のフルデータ）" と "submits/<id>.json" に分割保存。
@@ -4259,7 +4481,135 @@ const _explicitSubmitDel=new Set();
 /* 【全解析修正】サブミットの変更判定用の指紋（_rev を除く）。以前は読み込んだサブミットが _rev を持ったまま比較され、
    保存のたびに「変更あり」と判定されて rev が増え続けていた。 */
 function _submitFp(s){if(!s)return '';const c=Object.assign({},s);delete c._rev;delete c._w;return JSON.stringify(c)}
+/* 【R2 の骨格（laycat.project.json）の合流保存・v.2026.12.14.002】
+   以前は骨格を手元の内容で丸ごと上書きしていたため、まだ取り込んでいない他の人の変更（工程設定・メンバー・フォルダ名など）を、
+   別のショットを保存しただけで古い値に戻していた。書く直前に R2 の最新を読み、3-way（基準＝前回の保存/取り込み時・手元・相手）で
+   合流した内容を書く。手元で変えていない項目は必ず相手の最新が残る。
+   ・手元のメモリ（DB）は触らない。基準は「手元の値」のままなので、次の取り込みで相手の値が入る。
+   ・Worker が対応していれば条件付き保存（If-Match）を使い、読んでから書くまでの間に他の人が書いたら読み直してやり直す。
+   ・NAS（フォルダ）は対象外（従来どおり）。 */
+function _mergeSkelNode3(bn,on,tn){
+  const eq=(a,b)=>_canonJson(a)===_canonJson(b);
+  if(bn&&eq(on,bn))return tn;            /* 手元は変えていない → 相手の最新 */
+  if(eq(on,tn)||(bn&&eq(tn,bn)))return on; /* 相手は変えていない → 手元 */
+  const m=_mergeNode3(bn,on,tn);
+  if(!bn)return m;
+  /* 両方が変えた一覧は、id 単位で合流（A がメンバー X を、B が Y を同時に足しても両方残す） */
+  for(const k of ['members','statuses','tags','stageTemplates','stages','shotsParentIds']){
+    if(!Array.isArray(on[k])||!Array.isArray(tn[k])||eq(on[k],bn[k])||eq(tn[k],bn[k]))continue;
+    const b=Array.isArray(bn[k])?bn[k]:[],all=[...b,...on[k],...tn[k]];
+    if(all.every(x=>x&&typeof x==='object'&&x.id))m[k]=_mergeById3(b,on[k],tn[k]);
+    else if(all.every(x=>typeof x==='string'))                       /* 工程名・タグ id など文字列の一覧：手元の並びに、相手の追加と削除を反映 */
+      m[k]=[...on[k].filter(x=>tn[k].includes(x)||!b.includes(x)),...tn[k].filter(x=>!b.includes(x)&&!on[k].includes(x))];
+  }
+  /* 工程色などの「名前 → 値」は、キー単位で合流 */
+  for(const k of ['stageColors']){
+    if(on[k]&&tn[k]&&typeof on[k]==='object'&&typeof tn[k]==='object'&&!eq(on[k],bn[k])&&!eq(tn[k],bn[k])){
+      const b=bn[k]||{},o=Object.assign({},tn[k]);
+      for(const kk of new Set([...Object.keys(b),...Object.keys(on[k])])){if(on[k][kk]!==b[kk]){if(on[k][kk]===undefined)delete o[kk];else o[kk]=on[k][kk]}}
+      m[k]=o;
+    }
+  }
+  /* status は _mergeNode3 の対象外（正は status/{sid}.json、骨格のものは控え）。控えも相手の変更を残す */
+  if(eq(on.status,bn.status)&&!eq(tn.status,bn.status)){if(tn.status==null)delete m.status;else m.status=tn.status}
+  return m;
+}
+function _mergeSkeletonForSave(pid,baseData,meta,remote,shotOfNode){
+  const idMap=arr=>new Map((arr||[]).filter(n=>n&&n.id).map(n=>[n.id,n]));
+  const rm=idMap(remote.nodes),om=idMap(meta.nodes),bm=idMap(baseData&&baseData.nodes);
+  const tombs=m=>{const r=m.get(pid);return new Set(((r&&r._tomb)||[]).map(t=>t&&t.id).filter(Boolean))};
+  const dead=new Set([...tombs(rm),...tombs(om)]);
+  const nodes=[],kept=new Set();
+  for(const on of (meta.nodes||[])){
+    if(!on||!on.id)continue;
+    if(on.id!==pid&&dead.has(on.id))continue;              /* 相手が消したもの */
+    const tn=rm.get(on.id);
+    if(!tn){nodes.push(on);continue}                       /* 手元の追加（または相手の保存で抜けたもの） */
+    const isShot=shotOfNode.has(on.id);
+    let bn=bm.get(on.id)||null;if(bn&&isShot)bn=_skeletonNode(bn);
+    const m=_mergeSkelNode3(bn,on,tn);
+    nodes.push(isShot?_skeletonNode(m):m);
+  }
+  for(const tn of (remote.nodes||[])){                      /* 相手だけが持つもの＝相手の追加。削除記録が無ければ残す */
+    if(!tn||!tn.id||om.has(tn.id)||dead.has(tn.id))continue;
+    nodes.push(tn);kept.add(tn.id);
+  }
+  const out=Object.assign({},meta,{nodes});
+  const live=new Set(nodes.map(n=>n.id));
+  /* 相手の索引にだけあるショット：相手の追加なら残す。手元がショットでなくした（種別を変えた）ものは残さない */
+  const wasShot=id=>{const b=bm.get(id);return !!(b&&_isShotNodeForSave(b,baseData.nodes))};
+  out.shotIds=[...new Set([...(meta.shotIds||[]),...(remote.shotIds||[]).filter(id=>kept.has(id)||!wasShot(id))])].filter(id=>live.has(id));
+  out.submitIds=[...new Set([...(meta.submitIds||[]),...(remote.submitIds||[]).filter(id=>!_deletedSubmits.has(pid+':'+id))])];
+  const root=nodes.find(n=>n.id===pid);
+  if(root&&root.name)out.name=root.name;
+  return out;
+}
+/* saveProjectSplit が実際に書いた内容（pid → projectData の JSON）。_persistNow が保存基準に使う */
+const _splitBaseline={};
+/* このタブで利用者が消したサブミット（pid:subId）。骨格の合流で索引に戻さないため */
+const _deletedSubmits=new Set();
+async function _saveSkeletonR2(pid,meta,shotOfNode){
+  let base=null;try{base=_saveCache.proj[pid]?JSON.parse(_saveCache.proj[pid]):null}catch(_){base=null}
+  for(let i=0;i<6;i++){
+    if(i)await new Promise(r=>setTimeout(r,80+Math.random()*250*i)); /* ぶつかった人どうしで間をずらす */
+    const cur=await storage._readSkeletonR2(pid);
+    if(!cur.ok)return false;                       /* 読めないときは書かない（未保存として自動で再試行） */
+    if(cur.missing&&base)return false;             /* あったはずのプロジェクトが無い（削除された等）→ 作り直さない */
+    /* 基準が無いとき：読み込んでから誰も書いていなければ（rev が同じ）、R2 の内容そのものが基準 */
+    const baseNow=base||((cur.data&&(cur.data._rev|0)===((_loadedRev[pid]&&_loadedRev[pid].project)|0))?{nodes:cur.data.nodes}:null);
+    const out=cur.data?_mergeSkeletonForSave(pid,baseNow,meta,cur.data,shotOfNode):Object.assign({},meta);
+    out._rev=Math.max((_loadedRev[pid]&&_loadedRev[pid].project)|0,(cur.data&&cur.data._rev)|0)+1;
+    const ok=await storage.saveProject(pid,out,{etag:cur.etag});
+    if(ok==='conflict'){try{console.info('[laycat] 骨格の同時保存を検知。読み直してやり直します',{pid,try:i+1})}catch(_){}continue}
+    if(ok!==false)_revBucket(pid).project=out._rev;
+    return ok;
+  }
+  return false;
+}
+/* 【R2 の参加者名簿（_access.json）・v.2026.12.14.002】「この端末で足した人・外した人」だけを、R2 の最新の名簿に反映する。
+   以前は手元の名簿で丸ごと置き換えていたため、古い名簿のまま保存した人がいると、追加したばかりのメンバーが外れて入れなくなっていた。
+   戻り値：true＝反映済み／false＝失敗（未保存として再試行）。書き込み先は _access.json のみ。 */
+function _accessKeyOf(root){
+  const ids=((root&&root.members)||[]).map(m=>String((m&&m.id)||'').toLowerCase()).filter(Boolean).sort();
+  return String((root&&root.owner)||'').toLowerCase()+'|'+ids.join(',');
+}
+const _accessUnsaved=new Set();
+async function _syncR2Access(pid){
+  const root=getNode(pid);if(!root||!root.owner)return true;
+  const key=_accessKeyOf(root),prevKey=_saveCache.access[pid];
+  if(prevKey===key)return true;
+  const parse=k=>{const i=k.indexOf('|');return {owner:k.slice(0,i),ids:k.slice(i+1).split(',').filter(Boolean)}};
+  const ours=parse(key),prev=prevKey!=null?parse(prevKey):null;
+  for(let i=0;i<5;i++){
+    if(i)await new Promise(r=>setTimeout(r,80+Math.random()*200*i));
+    const cur=await storage._r2.getJsonEx('projects/'+pid+'/_access.json',{pid});
+    if(!cur.ok)return false;
+    let owner=ours.owner,ids=ours.ids,etag=null;
+    if(!cur.missing&&cur.data){
+      etag=cur.etag||null;
+      const rOwner=String(cur.data.owner||'').toLowerCase();
+      const rIds=(Array.isArray(cur.data.members)?cur.data.members:[]).map(x=>String(x||'').toLowerCase()).filter(Boolean);
+      const set=new Set(rIds);
+      const prevIds=new Set(prev?prev.ids:[]),ourIds=new Set(ours.ids);
+      for(const x of ours.ids)if(!prevIds.has(x))set.add(x);                 /* この端末で足した人 */
+      if(prev)for(const x of prev.ids)if(!ourIds.has(x))set.delete(x);       /* この端末で外した人（基準が無いときは誰も外さない） */
+      if(prev&&prev.owner===ours.owner&&rOwner)owner=rOwner;                  /* オーナーはこの端末で変えたときだけ反映 */
+      ids=[...set];
+      if(owner===rOwner&&ids.length===new Set(rIds).size&&ids.every(x=>rIds.includes(x))){_saveCache.access[pid]=key;return true}
+    }
+    const ok=await storage._r2.putAccess(pid,owner,ids,{etag});
+    if(ok==='conflict')continue;
+    if(ok)_saveCache.access[pid]=key;
+    return !!ok;
+  }
+  return false;
+}
 async function saveProjectSplit(pid,data){
+  /* 保存を始めた時点の内容を固定する。ショットはさらに、それぞれを書く直前の内容に置き換える（_savedSnaps） */
+  const _freeze=_freezeOnSave(pid);
+  if(_freeze)data=JSON.parse(JSON.stringify(projectData(pid)||data));
+  const _savedSnaps=new Map();
+  delete _splitBaseline[pid];
   const allNodes=Array.isArray(data.nodes)?data.nodes:[];
   /* 【v.056 D-4】v:5 status 分離を書き込み側でも徹底：shot.json に書き出す各ノードから
      status キーを物理的に除去する。status.json だけが権威源になり、他タブが assignee 等の
@@ -4304,8 +4654,9 @@ async function saveProjectSplit(pid,data){
         /* 【v.048 修正】保存応答の `r.body` ではなく、現在の DB から `_shotFileJsonForBaseline` で
            作り直す。次回 persist が生成する fingerprint と同じ関数を通すので原理的に乖離しない。
            取得失敗時のみ従来の `JSON.stringify(r.body)` にフォールバック。 */
-        const b=_shotFileJsonForBaseline(pid,sid);
+        const b=r.snap?r.snap.fp:_shotFileJsonForBaseline(pid,sid);
         shotCache[sid]=b||JSON.stringify(r.body);
+        if(r.snap)_savedSnaps.set(sid,r.snap.nodes);
         if(r.merged)anyShotMerged=true;
       }
       else{shotFailed++;try{console.warn('saveProjectSplit: shot save failed',{pid,sid})}catch(_){}}
@@ -4342,7 +4693,7 @@ async function saveProjectSplit(pid,data){
     const j=_submitFp(s);
     if(subCache[s.id]!==j){
       const r=await _saveSubmitWithLock(pid,s.id,s);
-      if(r&&r.ok){subCache[s.id]=_submitFp(r.body);if(r.merged)anySubMerged=true}
+      if(r&&r.ok){subCache[s.id]=r.fp!=null?r.fp:_submitFp(r.body);if(r.merged)anySubMerged=true}
     }
   }
   /* 【全解析修正】サブミットのファイルを消すのは、ノード削除で利用者が明示的に外したもの（_explicitSubmitDel）だけ。
@@ -4353,7 +4704,7 @@ async function saveProjectSplit(pid,data){
       const _ek=pid+':'+oldId;
       if(_explicitSubmitDel.has(_ek)){
         try{await storage.delSubmit(pid,oldId)}catch(_){}
-        _explicitSubmitDel.delete(_ek);
+        _explicitSubmitDel.delete(_ek);_deletedSubmits.add(_ek);
       }else{
         /* 明示削除でないものはファイルも索引（submitIds）も残す（全員の一覧から消えないように） */
         try{console.warn('[laycat] saveProjectSplit: submit missing from memory without explicit delete, kept',{pid,id:oldId})}catch(_){}
@@ -4368,6 +4719,12 @@ async function saveProjectSplit(pid,data){
   /* -------- project.json 骨格化 --------
      shot ファイルに切り出したノードは骨格から重量フィールドを除去
      （shot ファイル + 骨格の両方に entry は残る＝ロード時に Object.assign で完全復元） */
+  if(_freeze&&_savedSnaps.size){
+    /* 書いたショットは、書いた時点の内容で骨格を作る（並び順は変えない） */
+    const _byId=new Map();for(const ns of _savedSnaps.values())for(const n of ns)_byId.set(n.id,n);
+    for(let i=0;i<allNodes.length;i++){const x=_byId.get(allNodes[i].id);if(x){allNodes[i]=x;_byId.delete(x.id)}}
+    for(const x of _byId.values()){allNodes.push(x);shotOfNode.set(x.id,x.parentId)}
+  }
   const skeletonNodes=[];
   for(const n of allNodes){
     if(shotOfNode.has(n.id))skeletonNodes.push(_skeletonNode(n));
@@ -4389,8 +4746,14 @@ async function saveProjectSplit(pid,data){
     _saveProjectSplit_notifyFail(pid);
     return false; /* project.json も skip、baseline も未更新 → 次回 persist で全部再試行 */
   }
-  const ok=await storage.saveProject(pid,meta);
-  if(ok!==false)_revBucket(pid).project=meta._rev;
+  const _baseJ=_freeze?JSON.stringify(Object.assign({},data,{nodes:allNodes})):null;
+  const ok=(storage._backend(pid)==='r2')?await _saveSkeletonR2(pid,meta,shotOfNode) /* R2：最新と合流して書く（rev もその中で記録） */
+    :await storage.saveProject(pid,meta);
+  if(ok!==false){
+    if(storage._backend(pid)!=='r2')_revBucket(pid).project=meta._rev;
+    if(_baseJ)_splitBaseline[pid]=_baseJ;
+    if(_freeze)_migrationNeeded.delete(pid); /* 分割形式で書けた */
+  }
   return ok;
 }
 /* 【v073 追加】shot 保存失敗トーストを 30 秒スロットル（毎回 persist で失敗が続くと
@@ -4541,7 +4904,8 @@ async function _persistNow(){
              これにより次の autoRefresh の clean 判定（`baseline===before`）が正しく動作し、
              v.074 の「clean 時は remote 採用」経路が復活する（他ユーザーの status 更新が反映される）。
              失敗時は従来通り凍結 ps を使う（安全側フォールバック）。 */
-          try{_saveCache.proj[e.id]=JSON.stringify(projectData(e.id))}catch(_){_saveCache.proj[e.id]=ps}
+          if(_splitBaseline[e.id]){_saveCache.proj[e.id]=_splitBaseline[e.id];delete _splitBaseline[e.id]} /* 実際に書いた内容（_freezeOnSave を参照） */
+          else try{_saveCache.proj[e.id]=JSON.stringify(projectData(e.id))}catch(_){_saveCache.proj[e.id]=ps}
         }
       }
     }
@@ -4565,20 +4929,17 @@ async function _persistNow(){
       }catch(_){_skipReels=true}
       if(!_skipReels){
         _replaceProjReels(e.id,out);
-        const ok=await storage.saveReels(e.id,out);if(ok!==false)_saveCache.reels[e.id]=JSON.stringify(out)
+        const _rj=_freezeOnSave(e.id)?JSON.stringify(out):null; /* 書いている間の変更を保存済みにしない */
+        const ok=await storage.saveReels(e.id,_rj?JSON.parse(_rj):out);if(ok!==false)_saveCache.reels[e.id]=_rj||JSON.stringify(out)
       }
     }
     /* R2 プロジェクトの _access.json 同期：owner または members が変わったら R2 側にも反映
        （フォルダ運用プロジェクトはスキップ。R2 の Worker 認可のためだけの機構） */
     if(storage._backend(e.id)==='r2'){
-      const root=getNode(e.id);
-      if(root){
-        const memberEmails=(root.members||[]).map(m=>m&&m.id).filter(Boolean);
-        const accessKey=(root.owner||'').toLowerCase()+'|'+memberEmails.map(x=>String(x||'').toLowerCase()).sort().join(',');
-        if(_saveCache.access[e.id]!==accessKey&&root.owner){
-          try{const ok=await storage._r2.putAccess(e.id,root.owner,memberEmails);if(ok)_saveCache.access[e.id]=accessKey}catch(_){}
-        }
-      }
+      let okA=false;try{okA=await _syncR2Access(e.id)}catch(_){okA=false}
+      /* 以前は失敗しても知らせず、次に何か保存するまで反映されなかった → 未保存として知らせ、自動で再試行する */
+      if(!okA){_accessUnsaved.add(e.id);_markProjUnsaved(e.id)}
+      else if(_accessUnsaved.delete(e.id)&&_saveCache.proj[e.id]===JSON.stringify(projectData(e.id)))_unsavedProj.delete(e.id);
     }
   }
   if(mergedAny){try{toast('ほかの人の更新を取り込みました（元の内容はフォルダにバックアップ）')}catch(_){}try{render();resolveThumbs()}catch(_){}}
@@ -4699,7 +5060,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.14.001';
+const APP_VERSION='2026.12.14.002';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -5660,6 +6021,7 @@ async function refreshFromFolders(opts){
     try{const b=(_revBucket(e.id)&&_revBucket(e.id).shots)||{};for(const sid of Object.keys(b))localShotRev[sid]=b[sid]|0}catch(_){}
     /* 【全解析修正】読み込み中に自分の保存が完了したかを見るための世代番号（persist ごとに進む） */
     const _genAtStart=_persistGen;
+    const _readStartAt=Date.now();
     let remote=null;try{remote=(await _readRemoteForRefresh(e.id,{full:!!opts.full})).remote}catch(_){remote=null}
     if(!remote||!Array.isArray(remote.nodes)){
       /* 読めなかった回も rev の記録は退避値に戻す */
@@ -5684,6 +6046,8 @@ async function refreshFromFolders(opts){
       if(_collided.size){try{console.warn('[laycat] refreshFromFolders: same-rev collision detected',{pid:e.id,shots:[..._collided]})}catch(_){}}
     }catch(_){}
     const before=JSON.stringify(projectData(e.id));
+    /* R2：取り込みで入ってくる名簿の変更を「この端末で変えた分」と数えないため、取り込み前の名簿を控える */
+    const _accBefore=(storage._backend(e.id)==='r2')?_accessKeyOf(getNode(e.id)):null;
     /* 未保存変更が無ければ preferRemote：他ユーザーが変更した status / assignee / reviewer 等
        を確実に反映。未保存変更が残っていれば従来通り union のみで保守的に取り込む。 */
     const baseline=_saveCache.proj[e.id];
@@ -5731,7 +6095,10 @@ async function refreshFromFolders(opts){
        clean=false は rollback 検知＝preferRemote 自体発動しないので影響なし。
        これで v071 の副作用（他ユーザーの status 変更が自動反映されない）が正常時のみ解消される
        ＝「rollback 時は守る、正常時は同期する」の両立。 */
-    try{_unionRemoteIntoDB(e.id,remote,{preferRemote:clean,remoteAuthoritative:clean})}catch(_){}
+    /* R2：手元に未保存の変更がある・自分の保存と重なった回は、名簿・工程・担当などの項目を埋めない（deferFields）。
+       「空なら埋める／長いほうの一覧を採る」処理が、外したばかりのメンバーや空にした担当を、保存前の古い内容で戻していた。
+       版・コメント・新しいショットの追加だけ取り込み、項目は下の 3-way か次の取り込みに任せる。 */
+    try{_unionRemoteIntoDB(e.id,remote,{preferRemote:clean,remoteAuthoritative:clean,deferFields:!clean&&storage._backend(e.id)==='r2'})}catch(_){}
     /* 【仕様変更 2026-11-25】他の人が更新したショット（ショットファイルの rev が進んだもの）は、保存時と同じ
        3-way マージ（基準＝前回の保存/読み込み時・手元・相手）で取り込み、画面にすぐ出す。
        以前は版・コメントの追加と一部の項目しか取り込まず、工程（currentStage）・タグ・移動などは
@@ -5816,8 +6183,12 @@ async function refreshFromFolders(opts){
        この設計だと F5（loadProject → parsed が DB になる経路）でしか status が反映されず、
        autoRefresh 経由での他ユーザー変更が「操作しても取り込まれない」現象になっていた。
        ここで `clean` 時に限り remote.nodes → DB.nodes へ status を明示的に同期。
-       null/'' への「未着手戻し」も remote 側がキーを持てば尊重する（authoritative なので）。 */
-    if(clean){
+       null/'' への「未着手戻し」も remote 側がキーを持てば尊重する（authoritative なので）。
+       R2：ステータスの変更は必ずその場で status/{sid}.json に書かれる（手元だけの未保存ステータスは無い）ので、
+       clean でなくても反映する。以前は、同時保存などで一度「未保存あり」と判定されると、自分が次に何か保存するまで
+       他の人のステータス変更が画面に出なかった。自分が変えている最中・変えた直後のショットは下の判定で除く。 */
+    const _isR2=storage._backend(e.id)==='r2';
+    if(clean||_isR2){
       const remoteById=new Map();
       for(const rn of (remote.nodes||[]))if(rn&&rn.id)remoteById.set(rn.id,rn);
       for(const ex of DB.nodes){
@@ -5826,6 +6197,9 @@ async function refreshFromFolders(opts){
         /* v.035：status/{sid}.json の保存が失敗して再試行待ちのショットは、ディスクの古い値で戻さない
            （戻すと利用者の変更が画面からもディスクからも消える）。再試行が済めば次回から通常どおり同期。 */
         if(_statusRetry.has(e.id+':'+ex.id))continue;
+        /* R2：status/ を読めなかったショットは触らない（骨格の控えの古い値で戻さない） */
+        if(remote._stErr&&(remote._stErr===true||remote._stErr.has(ex.id)))continue;
+        if(_isR2&&(_statusTouch.get(e.id+':'+ex.id)||0)>=_readStartAt)continue;
         const rHas=Object.prototype.hasOwnProperty.call(rn,'status');
         const rs=(rn.status==null||rn.status==='')?null:rn.status;
         const ls=(ex.status==null||ex.status==='')?null:ex.status;
@@ -5870,6 +6244,12 @@ async function refreshFromFolders(opts){
         }
       }
     }
+    /* 取り込む前に手元で名簿を変えていなければ、基準を取り込み後の名簿に進める（他の人の変更を書き戻さない）。
+       保存基準（_afterPre）とともに、ここまで await を挟まずに取ること（下のリールの読み込み中に手元で変わった分を
+       「保存済み」に数えると、その変更が書かれなくなる） */
+    if(_accBefore!=null&&_saveCache.access[e.id]===_accBefore)_saveCache.access[e.id]=_accessKeyOf(getNode(e.id));
+    const _afterPre=_freezeOnSave(e.id)?JSON.stringify(projectData(e.id)):null;
+    if(_afterPre!=null&&clean&&_afterPre!==before)_saveCache.proj[e.id]=_afterPre;
     /* 【全解析修正】リールも取り込む（以前は起動時と再接続時しか読み直さず、他の人が作ったリールが見えなかった）。
        手元に未保存のリール変更がある場合は手元を優先し、保存基準は進めない（次の保存で 3-way マージ）。 */
     try{
@@ -5884,11 +6264,11 @@ async function refreshFromFolders(opts){
         }
       }
     }catch(_){}
-    const after=JSON.stringify(projectData(e.id));
+    const after=_afterPre!=null?_afterPre:JSON.stringify(projectData(e.id));
     if(after!==before){
       changed=true;
       if(clean){
-        _saveCache.proj[e.id]=after;
+        if(_afterPre==null)_saveCache.proj[e.id]=after;
         /* 同期：readProjectData の内部 _hydrateShots は recordRev:false で bucket を更新しないので、
            preferRemote 時に別途 remote のショット/サブミット _rev と shot cache を最新化する。
            これをしないと次回 save で無駄な merge が走り、旧 `_mergeShotFileInto`（union-fill）に
@@ -6361,7 +6741,8 @@ async function createSubmitBlock(){
     /* サブミットは作らないので、先に保存した版から submitId の紐付けを外す（存在しないサブミットを指さないように） */
     for(const {v} of okd){try{delete v.submitId;delete v.submitName}catch(_){}}
     await persist();
-    toast(failed+'件の動画を保存できませんでした（フォルダの接続・権限・空き容量を確認してください）。サブミットは作成していません。保存できた動画はアップロード済みです。');
+    const _pf=storage.recentPutFail(pid);
+    toast(failed+'件の動画を保存できませんでした（'+(_pf?'理由は別の通知を確認してください':'フォルダの接続・権限・空き容量を確認してください')+'）。サブミットは作成していません。保存できた動画はアップロード済みです。');
     try{render();resolveThumbs()}catch(_){}
     return;
   }
@@ -14168,6 +14549,7 @@ async function connectR2ProjectById(pid,tid){
     normalizeNodes();
     const root=getNode(pid);const reg=REG.find(e=>e.id===pid);
     if(reg&&root){reg.name=root.name||pid;reg.backend='r2';reg.tid=resolvedTid;root.storageBackend='r2';root.tid=resolvedTid;}
+    if(!data.enc&&(!data.v||data.v<4))_migrationNeeded.add(pid); /* 旧形式：最初の保存で全ショットを書き出す（seedProjBaseline を参照） */
     seedProjBaseline(pid);
     await storage.saveRegistry(REG);
     return true;
@@ -15825,6 +16207,9 @@ function seedProjBaseline(id){
       /* 【全解析修正】このプロジェクトのショットだけを種付け（以前は他プロジェクトのショットまで入り、
          初回保存で存在しないファイルへの delShot/delStatus を大量に投げていた） */
       if(_isShotNodeForSave(n, allNodes)&&rootOfId(n)===id){
+        /* 旧形式（v<4・shots/ がまだ無い）は「保存済み」にしない。保存済みとみなすと、最初の保存で変えたショットしか
+           shots/ に書かれないのに骨格からは全ショットの版・コメントが抜かれ、ほかのショットの動画・FB が消える */
+        if(_migrationNeeded&&_migrationNeeded.has(id)&&_freezeOnSave(id))continue;
         const kids=allNodes.filter(x=>x.parentId===n.id);
         _saveCache.shot[id][n.id]=JSON.stringify({v:1,shotId:n.id,nodes:[_stripS(n),...kids.map(_stripS)]});
       }
@@ -15840,8 +16225,7 @@ function seedProjBaseline(id){
     if(storage._backend(id)==='r2'){
       const root=getNode(id);
       if(root){
-        const memberEmails=(root.members||[]).map(m=>m&&m.id).filter(Boolean);
-        _saveCache.access[id]=(root.owner||'').toLowerCase()+'|'+memberEmails.map(x=>String(x||'').toLowerCase()).sort().join(',');
+        _saveCache.access[id]=_accessKeyOf(root);
       }
     }
   }catch(_){}
@@ -15931,6 +16315,7 @@ function _mergeNodeInto(a,b,opts){
      v074（副作用解消）：remoteAuthoritative フラグを opts に追加。clean=true（＝remote が本当に新しい）と分かる時のみ、
        state 系除外を無効化して remote 採用に戻す。clean=false（rollback 検知）時は fill-only で守る。
        → 「正常時は他ユーザー status 変更を即時反映、rollback 時のみ守る」の両立。 */
+  if(opts&&opts.deferFields)return; /* 項目（担当・説明・名簿・工程など）には触らない（refreshFromFolders の説明を参照） */
   const _authoritative=!!(opts&&opts.remoteAuthoritative);
   /* 【v.056 D-5】status は v:5 で status.json に分離済み。state keys からも scalar loop からも
      除外。これで refresh 経路の union-fill が status を触らなくなり、v:5 status.json だけが
@@ -16061,11 +16446,17 @@ function renderProjectLock(s,root){
         const res=await decryptProject(root.id,inp.value);
         if(!res.ok){fail();return}
         /* Phase 2/3 Issue A：暗号化プロジェクトが分割形式(v>=4)なら shots/ と submits/ を個別復号でハイドレート */
-        try{await storage._hydrateShots(root.id,res.data);await storage._hydrateSubmits(root.id,res.data);}catch(_){}
+        try{await storage._hydrateShots(root.id,res.data);await storage._hydrateSubmits(root.id,res.data);
+          /* R2：ステータスの正は status/ にある（骨格の値は控えで古いことがある） */
+          if(storage._backend(root.id)==='r2')await storage._hydrateStatuses(root.id,res.data);
+        }catch(_){}
         loadDecryptedIntoDB(root.id,res.data);
+        /* R2：読み込んだ直後の内容を保存基準にする（await を挟まない）。基準が無いまま保存すると、合流保存が
+           「自分が外したメンバー・消した項目」を相手の追加と区別できず、元に戻してしまう */
+        if(storage._backend(root.id)==='r2')seedProjBaseline(root.id);
         /* Phase 2/3 Issue I：暗号化かつ旧形式(v<4) → 分割移行モーダルを提示（次回 persist で新形式に書き出し） */
         if(!res.data.v||res.data.v<4){_migrationNeeded=_migrationNeeded||new Set();_migrationNeeded.add(root.id);setTimeout(()=>{try{offerPhase2Migration()}catch(_){}},500)}
-        try{const rls=await storage.loadReels(root.id);if(Array.isArray(rls))for(const r of rls)if(!DB.reels.some(x=>x.id===r.id))DB.reels.push(r)}catch(_){}
+        try{const rls=await storage.loadReels(root.id);if(Array.isArray(rls)){for(const r of rls)if(!DB.reels.some(x=>x.id===r.id))DB.reels.push(r);if(storage._backend(root.id)==='r2')_saveCache.reels[root.id]=JSON.stringify((DB.reels||[]).filter(r=>(r.projectId||reelProjectId(r))===root.id))}}catch(_){}
         markUnlocked(root.id);render();resolveThumbs();
       }else if(await verifyPass(root,inp.value)){
         /* 旧・ハッシュゲート方式：解錠時に暗号化方式へ移行（次回保存から暗号化される） */
@@ -16115,6 +16506,8 @@ function openMembersWindow(root){
   d.body.innerHTML='';
   const src=projectMembers(root);
   let work=src.map(m=>({id:m.id||'',name:m.name||'',roles:(m.roles||[]).join(', '),color:m.color||'#4da6ff',active:m.active!==false}));
+  /* この窓を開いた（または最後に保存した）時点の名簿。開いている間に他の人が足したメンバーを、保存で消さないため */
+  let _openIds=new Set(src.map(m=>String((m&&m.id)||'').toLowerCase()).filter(Boolean));
 
   const hd=ce('div','hd');
   hd.appendChild(ce('h1',null,'👥 メンバー管理'));
@@ -16346,6 +16739,11 @@ function openMembersWindow(root){
        v.130：pathHint も招待と自分の folderProjects に乗せる。
        v.134：旧メンバーから消えたメールには削除指示（revocation）を発行。 */
     const _oldMembers=(Array.isArray(root.members)?root.members:[]);
+    /* 窓を開いている間に取り込まれた、他の人が足したメンバーは残す（この窓の表には出ていないので、消したことにしない） */
+    let _addedByOthers=0;
+    for(const m of _oldMembers){const k=String((m&&m.id)||'').toLowerCase();if(k&&!_openIds.has(k)&&!seen.has(k)){_addedByOthers++;out.push(m);seen.add(k);work.push({id:m.id,name:m.name||'',roles:(m.roles||[]).join(', '),color:m.color||'#4da6ff',active:m.active!==false})}}
+    _openIds=new Set(seen);
+    if(_addedByOthers)redraw();
     const _oldIds=new Set(_oldMembers.map(m=>String(m&&m.id||'').toLowerCase()).filter(Boolean));
     const _newIds=new Set(out.map(m=>String(m.id||'').toLowerCase()).filter(Boolean));
     const _myEmail=String((authUser&&authUser.email)||'').toLowerCase();
@@ -16548,8 +16946,9 @@ async function uploadVersion(node,file,ui,opts){
     ui.pct.textContent='保存中...';ui.bi.style.width='60%';
     const ext=(file.name.match(/\.[^.]+$/)||[''])[0];const id=newId('media');
     const sub=opts.sub||'media';const thumbSub=opts.sub?opts.sub+'/thumbnails':'thumbnails';const pm={projectId:opts.projectId};
-    const mediaRef=await storage.putMedia(sub,id+ext,file,pm);
-    if(!mediaRef){ui.prog.classList.add('hidden');toast('保存できませんでした。保存先フォルダの設定・接続・空き容量・書き込み権限を確認してください');return}
+    /* 大きい動画を R2 に分割で送るときは、送れた割合を出す（それ以外は従来どおり） */
+    const mediaRef=await storage.putMedia(sub,id+ext,file,{projectId:opts.projectId,onProgress:(done,total)=>{ui.pct.textContent='アップロード中... '+Math.floor(done/total*100)+'%';ui.bi.style.width=(30+Math.round(done/total*65))+'%'}});
+    if(!mediaRef){ui.prog.classList.add('hidden');if(!storage.recentPutFail(opts.projectId))toast('保存できませんでした。保存先フォルダの設定・接続・空き容量・書き込み権限を確認してください');return}
     _uvSaved.push(mediaRef);
     /* アップロード直後のレンダリングで storage.getURL が R2 から再ダウンロードし直すのを回避するため、
        元 File からその場で blob URL を作って urlCache に投入する。

@@ -725,12 +725,18 @@ LayCAT 本体 v.086〜v.089 と pmboard v.042〜v.045 で資料タブ（PureRef 
 - 暫定案：v:4 プロジェクトでのパスワード変更・解除を一時停止する。
 - 参照：全解析 storage#2（laycat_dev.html の openRename パスワード欄・persist 前の再読込・encryptShot/decryptShot）。
 
+### 1-2. NAS の保存で変更が消える 2 件（高・2026-12-14 に発見・beta v0.6.0 で再現）
+- **保存中の操作が残らない**：保存の読み書き中に次の操作をすると、その変更が「保存済み」と誤って記録され、同じショットを次に変えるまでファイルに残らない。
+- **旧形式（v<4）を移行せずに編集すると、ほかのショットの動画一覧・コメントが消える**：起動時の案内で「後で」→ 1 ショットだけ編集。直前の内容は `laycat.project.conflict-*.json` に残る。
+- どちらも R2 では v.2026.12.14.002 で対応済み。NAS は `_freezeOnSave()` を `return true` にすると有効になる（testenv で確認済み）。ユーザーの判断待ち。
+
 ### 2. 暗号化プロジェクトでも平文のまま残るファイル（中）
 - status/（ステータス・履歴・メール）、audit/（メール・スタックトレース）、reference/items（資料テキスト）、milestones.json は暗号化されない。
 - 参照：全解析 storage#15。
 
 ### 3. プロジェクト骨格（laycat.project.json）の楽観ロック（③と同根・中）
 - 骨格の保存は丸ごと上書きのため、他の人の保存で R2 のステータス（骨格に inline）、プロジェクト設定（stages/statuses/stageColors）、メンバー（root.members → R2 の _access.json）が古い値に戻ることがある。
+- **R2 は v.2026.12.14.002 で対応済み**（ステータスの別ファイル化・骨格の合流保存・`_access.json` の差分反映）。残りは NAS の骨格（プロジェクト設定・メンバー。ステータスは別ファイルなので対象外）。
 - v.036 で削除記録（_tomb）の取り込みは対応済み。残りは `remote._rev > projRev` のときの骨格 3-way マージ（ルート設定・submitIds の和集合）と、R2 の status ファイル対応（③）。
 - 参照：全解析 storage#6、modal#2、ステータス不反映③。
 

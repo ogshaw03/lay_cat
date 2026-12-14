@@ -764,7 +764,7 @@ a{color:var(--accent);text-decoration:none;cursor:pointer}
 /* pmboard 版管理（LayCAT 本体と同じ運用）
    Dev（`pmboard_dev.html`）：日付ベース `YYYY.MM.DD.NNN` — dev コミットごとに +1
    Beta（`pmboard.html`）：`pmboard vX.Y.Z` — Beta 反映時のみ更新 */
-const APP_VERSION='2026.11.25.003';
+const APP_VERSION='2026.12.14.001';
 /* v.082：デモモード（?demo=1） — LayCAT と同じ URL パラメータで PMB も試用可能に。
    ?tab=<X> で初期タブ（gantt / efforts / reference 等）に遷移。 */
 const DEMO_MODE = (()=>{try{return new URLSearchParams(location.search).get('demo')==='1'}catch(_){return false}})();
@@ -1727,6 +1727,12 @@ async function loadProjectData(){
     const f = await storage.readJson(`status/${name}`);
     if(f && f.shotId) statusMap[f.shotId] = f;
   }));
+  /* R2：status/ のファイルがまだ無いショットは、骨格（laycat.project.json）に控えてあるステータスを使う。
+     LayCAT 本体が R2 でも status/ に書くようになる前（2026-12-14 より前）に付けたステータスを表示するため。
+     履歴は無いので実績バー・工数には出ない（次に変更したときから status/ に記録される）。表示用のみで、書き込みはしない。 */
+  if(storage.backend==='r2'){
+    for(const n of allNodes){ if(n && n.id && n.status && !statusMap[n.id]) statusMap[n.id] = {v:1, shotId:n.id, status:n.status, history:[]}; }
+  }
 
   /* schedule/*.json 全部読む */
   const scheduleNames = await storage.listDir('schedule');
