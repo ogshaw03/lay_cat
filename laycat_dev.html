@@ -2978,6 +2978,20 @@ const storage={
       return {ok:true,missing:false,data:d,etag:g.etag||null};
     }catch(_){return {ok:false}}
   },
+  /* 同じく、フォルダ（NAS）の骨格を保存直前の合流用に読む。戻り値は _readSkeletonR2 と同じ形 */
+  async _readSkeletonFolder(id){
+    const ph=await this.projRoot(id);if(!ph)return {ok:true,missing:true,data:null,noFolder:true};
+    const d=await this._readProjFile(ph);
+    if(!d)return (this._lastReadErrors||[]).length?{ok:false}:{ok:true,missing:true,data:null};
+    if(!d.enc)return {ok:true,missing:false,data:d};
+    const key=projKey(id);if(!key)return {ok:false};
+    try{
+      const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv:_unhex(d.iv)},key,_unb64(d.ct));
+      const x=JSON.parse(new TextDecoder().decode(buf));
+      if(d._rev!=null)x._rev=d._rev;
+      return {ok:true,missing:false,data:x};
+    }catch(_){return {ok:false}}
+  },
   /* opts.etag（R2 のみ）：読んだときから変わっていなければ書く。変わっていたら 'conflict' を返す */
   async saveProject(id,data,opts){
     /* 暗号化プロジェクトは封筒に変換してから書き込む（鍵が無ければ保存しない＝上書き防止） */
@@ -4556,7 +4570,7 @@ function _submitFp(s){if(!s)return '';const c=Object.assign({},s);delete c._rev;
    合流した内容を書く。手元で変えていない項目は必ず相手の最新が残る。
    ・手元のメモリ（DB）は触らない。基準は「手元の値」のままなので、次の取り込みで相手の値が入る。
    ・Worker が対応していれば条件付き保存（If-Match）を使い、読んでから書くまでの間に他の人が書いたら読み直してやり直す。
-   ・NAS（フォルダ）は対象外（従来どおり）。 */
+   ・NAS（フォルダ）も v.2026.12.14.004 から同じ合流を使う（_saveSkeletonFolder）。 */
 function _mergeSkelNode3(bn,on,tn){
   const eq=(a,b)=>_canonJson(a)===_canonJson(b);
   if(bn&&eq(on,bn))return tn;            /* 手元は変えていない → 相手の最新 */
@@ -4636,6 +4650,161 @@ async function _saveSkeletonR2(pid,meta,shotOfNode){
     return ok;
   }
   return false;
+}
+/* 【NAS の骨格（laycat.project.json）の合流保存・v.2026.12.14.004】
+   R2 と同じく、書く直前に最新を読んで 3-way で合流した内容を書く。以前は手元の内容で丸ごと上書きしていたため、
+   ほぼ同時に保存した人の設定（工程・色・メンバー・フォルダ名など）や、足したばかりのショットの登録が古い内容に戻っていた。
+   NAS には「読んだときから変わっていなければ書く」仕組みが無いので、読んでから書くまでの一瞬に重なると、まだ上書きが起こり得る。
+   → ファイルに直近の書き込み ID の履歴（_wh：'rev:ID' の配列）を持たせ、自分の書き込みが履歴に無ければ「自分の書き込みを知らない人が
+     上書きした」と分かるようにする。そのときは、自分が変えた項目のうち元の値に戻っているものだけを足し直す（_healSkel）。
+     確認するのは、次の保存の直前・定期の取り込み・書いた約 2.5 秒後（_scheduleSkelCheck）。
+   ・_wh を書かない古い版（beta v0.6.0 以前）が上書きしたときは履歴が無い → 90 秒以内の自分の変更だけを同じ方法で足し直す。
+   ・書き込み先は laycat.project.json のみ。手元のメモリは触らない（相手の値は次の取り込みで入る）。 */
+const _mySkelWrites={}; /* pid → [{w, rev, at, patches:[{at, f, adds, subs}]}]（このタブが書いたもの。古い順） */
+const _SKEL_UNKNOWN_MS=90*1000,_SKEL_KEEP_MS=3*60*1000,_SKEL_HIST=200;
+/* 1 項目の変更を「足した・外した・変えた」に分けて記録する（一覧は要素ごと、名前→値の表はキーごと） */
+function _skelFieldDiff(a,b){
+  const js=_canonJson,arr=x=>x===undefined||Array.isArray(x),obj=x=>x===undefined||(x&&typeof x==='object'&&!Array.isArray(x));
+  if(arr(a)&&arr(b)){
+    const A=a||[],B=b||[],all=[...A,...B];
+    if(all.length&&all.every(x=>x&&typeof x==='object'&&x.id)){
+      const am=new Map(A.map(x=>[x.id,x])),bm=new Map(B.map(x=>[x.id,x]));
+      return {t:'ids',from:a,to:b,set:B.filter(x=>!am.has(x.id)||js(am.get(x.id))!==js(x)).map(x=>({id:x.id,from:am.get(x.id),to:x})),del:A.filter(x=>!bm.has(x.id))};
+    }
+    if(all.length&&all.every(x=>typeof x==='string'))return {t:'strs',from:a,to:b,add:B.filter(x=>!A.includes(x)),del:A.filter(x=>!B.includes(x))};
+  }else if(obj(a)&&obj(b)&&(a||b)){
+    const A=a||{},B=b||{};
+    return {t:'map',from:a,to:b,keys:[...new Set([...Object.keys(A),...Object.keys(B)])].filter(k=>js(A[k])!==js(B[k])).map(k=>({k,from:A[k],to:B[k]}))};
+  }
+  return {t:'val',from:a,to:b};
+}
+/* 記録した変更を cur に当てる。元の値に戻っているところだけ直し、ほかの人が別の値にしたものは触らない */
+function _skelFieldApply(d,cur){
+  const js=_canonJson,cp=x=>x===undefined?undefined:JSON.parse(JSON.stringify(x));
+  const empty=x=>x==null||x===''||(Array.isArray(x)&&!x.length);
+  if(js(cur)===js(d.to)||(empty(cur)&&empty(d.to)))return {v:cur,ch:0};
+  if(js(cur)===js(d.from)||(empty(cur)&&empty(d.from)))return {v:cp(d.to),ch:1};
+  let ch=0;
+  if(d.t==='ids'&&(cur===undefined||Array.isArray(cur))){
+    let out=(cur||[]).slice();
+    for(const x of d.set){const i=out.findIndex(y=>y&&y.id===x.id);if(i<0){if(x.from===undefined){out.push(cp(x.to));ch++}}else if(x.from!==undefined&&js(out[i])===js(x.from)){out[i]=cp(x.to);ch++}}
+    for(const x of d.del){const i=out.findIndex(y=>y&&y.id===x.id&&js(y)===js(x));if(i>=0){out.splice(i,1);ch++}}
+    return {v:out,ch};
+  }
+  if(d.t==='strs'&&(cur===undefined||Array.isArray(cur))){
+    const out=(cur||[]).filter(x=>!d.del.includes(x));ch+=(cur||[]).length-out.length;
+    for(const x of d.add)if(!out.includes(x)){out.push(x);ch++}
+    return {v:out,ch};
+  }
+  if(d.t==='map'&&(cur===undefined||(cur&&typeof cur==='object'&&!Array.isArray(cur)))){
+    const out=Object.assign({},cur||{});
+    for(const x of d.keys){if(js(out[x.k])!==js(x.from)||js(out[x.k])===js(x.to))continue;if(x.to===undefined)delete out[x.k];else out[x.k]=cp(x.to);ch++}
+    return {v:out,ch};
+  }
+  return {v:cur,ch:0};
+}
+/* 今回の保存で自分が変えたもの（基準→手元）。ショットの中身は shots/ が正なので、設定・フォルダと、足したもの・消したものの登録だけ */
+function _skelPatch(pid,baseData,meta,shotOfNode){
+  const skip=new Set(['id','versions','comments','status','_vtomb','_ctomb','_ntomb']);
+  const bm=new Map(((baseData&&baseData.nodes)||[]).filter(n=>n&&n.id).map(n=>[n.id,n]));
+  const f=[],adds=[];
+  for(const n of (meta.nodes||[])){
+    const b=bm.get(n.id);
+    if(!b){if(baseData)adds.push(n.id);continue}
+    if(shotOfNode.has(n.id))continue;
+    for(const k of new Set([...Object.keys(b),...Object.keys(n)])){
+      if(skip.has(k)||_canonJson(b[k])===_canonJson(n[k]))continue;
+      f.push({id:n.id,k,d:JSON.parse(JSON.stringify(_skelFieldDiff(b[k],n[k])))});
+    }
+  }
+  const bs=new Set(((baseData&&baseData.submits)||[]).map(x=>x&&x.id));
+  return {f,adds,subs:baseData?(meta.submitIds||[]).filter(id=>!bs.has(id)):[]};
+}
+/* 読んだ骨格 data に、上書きされて消えた自分の変更を足し直す。戻り値：{n: 直した項目の数（0＝消えていない）, patches: 当て直した変更}。
+   before：この時刻より後に終わった自分の書き込みは、読んだ内容に入っていなくて当然なので見ない。
+   記録は古い順。ファイルの履歴に自分の書き込みがあれば、それより前の分もすべて入っている（同じ流れで書き足しているため）。 */
+function _healSkel(pid,data,before){
+  const none={n:0,patches:[]};
+  let recs=_mySkelWrites[pid];if(!recs||!recs.length||!data||!Array.isArray(data.nodes))return none;
+  const now=Date.now(),hist=Array.isArray(data._wh)?data._wh:null;
+  let minRev=Infinity;const ws=new Set();
+  for(const h of (hist||[])){const i=String(h).indexOf(':');if(i<0)continue;minRev=Math.min(minRev,parseInt(h,10)|0);ws.add(String(h).slice(i+1))}
+  let last=-1;recs.forEach((r,i)=>{if(ws.has(r.w))last=i});
+  /* 入っていると分かった記録も、直後はまだ上書きされ得るのでしばらく覚えておく */
+  const lost=recs.slice(last+1).filter(r=>before==null||r.at<=before);
+  recs=_mySkelWrites[pid]=recs.filter((r,i)=>i>last||now-r.at<_SKEL_KEEP_MS);
+  if(!lost.length)return none;
+  const full=!!hist&&hist.length>=_SKEL_HIST; /* 履歴が上限まで埋まっている：範囲外の古い書き込みは、上書きではなく切り詰められただけ */
+  const nm=new Map(data.nodes.filter(n=>n&&n.id).map(n=>[n.id,n]));
+  const root=nm.get(pid),was=new Map(),miss=new Set(),patches=[],drop=new Set();
+  for(const r of lost){
+    const sure=!!hist&&minRev<=r.rev;                              /* 履歴の範囲内なのに無い＝上書きされた */
+    const ps=sure?r.patches:full?[]:r.patches.filter(q=>now-q.at<_SKEL_UNKNOWN_MS); /* 履歴では分からない（古い版の人が保存した）→ 直近の変更だけ */
+    if(!ps.length){drop.add(r);continue}
+    for(const q of ps){
+      patches.push(q);
+      for(const x of q.f){
+        const n=nm.get(x.id);if(!n)continue;
+        const key=x.id+'\n'+x.k,a=_skelFieldApply(x.d,n[x.k]);
+        if(!a.ch)continue;
+        if(!was.has(key))was.set(key,{n,k:x.k,j:_canonJson(n[x.k])});
+        if(a.v===undefined)delete n[x.k];else n[x.k]=a.v;
+      }
+    }
+  }
+  if(drop.size){const k=recs.filter(r=>!drop.has(r));if(k.length)_mySkelWrites[pid]=k;else delete _mySkelWrites[pid]}
+  /* 足したもの（ショット・フォルダ・提出）の登録は、保存時の合流が手元から戻す。ここでは抜けているかだけを見る */
+  const dead=new Set([..._collectTombIds(),...((root&&root._tomb)||[]).map(t=>t&&t.id)]);
+  for(const q of patches){
+    for(const id of q.adds)if(!nm.has(id)&&!dead.has(id)&&getNode(id))miss.add(id);
+    for(const id of q.subs)if(!(data.submitIds||[]).includes(id)&&!_deletedSubmits.has(pid+':'+id)&&(DB.submits||[]).some(z=>z&&z.id===id))miss.add(id);
+  }
+  let n=miss.size;for(const c of was.values())if(_canonJson(c.n[c.k])!==c.j)n++; /* 足して外した、のように差し引き変わらないものは数えない */
+  return {n,patches};
+}
+const _skelCheckTimer=new Map();
+/* 書いた約 2.5 秒後に 1 回だけ読み、自分の変更が上書きされていたら保存し直す（読むだけ。消えていなければ何も書かない） */
+function _scheduleSkelCheck(pid){
+  if(_skelCheckTimer.has(pid))clearTimeout(_skelCheckTimer.get(pid));
+  _skelCheckTimer.set(pid,setTimeout(async()=>{
+    _skelCheckTimer.delete(pid);
+    if(_persistBusy||!getNode(pid))return; /* 保存中なら、その保存が直前に確かめる */
+    const at=Date.now();let cur=null;try{cur=await storage._readSkeletonFolder(pid)}catch(_){cur=null}
+    if(cur&&cur.ok&&cur.data&&_healSkel(pid,cur.data,at).n)_markLostWrite(pid,'@skel');
+  },2300+Math.random()*600));
+}
+async function _saveSkeletonFolder(pid,meta,shotOfNode){
+  const at=Date.now();
+  let base=null;try{base=_saveCache.proj[pid]?JSON.parse(_saveCache.proj[pid]):null}catch(_){base=null}
+  const known=(_loadedRev[pid]&&_loadedRev[pid].project)|0;
+  const cur=await storage._readSkeletonFolder(pid);
+  /* 読めないとき：前回の内容を知っていれば書かない（未保存として自動で再試行）。知らなければ従来どおり書く */
+  if(!cur.ok&&base)return false;
+  if(cur.missing&&!cur.noFolder&&base&&known>0)return false; /* あったはずのファイルが無い（移動・削除・同期中）→ 作り直さない */
+  const disk=(cur.ok&&cur.data&&(cur.data.v|0)>=4&&Array.isArray(cur.data.nodes))?cur.data:null; /* 旧形式（v<4）は _persistNow が全体を合流済み */
+  let out=meta,healed={n:0,patches:[]};
+  if(disk){
+    const baseNow=base||((disk._rev|0)===known?{nodes:disk.nodes}:null); /* 基準が無く、読み込んでから誰も書いていなければ、ファイルの内容そのものが基準 */
+    healed=_healSkel(pid,disk,at);
+    out=_mergeSkeletonForSave(pid,baseNow,meta,disk,shotOfNode);
+  }
+  const w=_newWriteId();
+  out._rev=Math.max(known,(cur.data&&cur.data._rev)|0)+1;
+  out._w=w;
+  out._wh=[...((disk&&Array.isArray(disk._wh))?disk._wh:[]),out._rev+':'+w].slice(-_SKEL_HIST);
+  const ok=await storage.saveProject(pid,out);
+  if(ok===false)return false;
+  _revBucket(pid).project=out._rev;
+  if(!cur.noFolder){
+    /* 上書きされて当て直した変更は、今回の書き込みの記録に引き継ぐ（古い記録を残すと、あとで外したものまで足し直してしまう） */
+    const carried=new Set(healed.patches);
+    const rest=(_mySkelWrites[pid]||[]).filter(r=>!r.patches.some(q=>carried.has(q)));
+    _mySkelWrites[pid]=[...rest,{w,rev:out._rev,at:Date.now(),patches:[...healed.patches,Object.assign({at:Date.now()},_skelPatch(pid,base,meta,shotOfNode))]}];
+    _clearLostWrite(pid,'@skel');
+    if(healed.n){try{console.info('[laycat] 骨格の同時保存で消えた変更を書き戻しました',{pid,items:healed.n})}catch(_){}}
+    _scheduleSkelCheck(pid);
+  }
+  return ok;
 }
 /* 【R2 の参加者名簿（_access.json）・v.2026.12.14.002】「この端末で足した人・外した人」だけを、R2 の最新の名簿に反映する。
    以前は手元の名簿で丸ごと置き換えていたため、古い名簿のまま保存した人がいると、追加したばかりのメンバーが外れて入れなくなっていた。
@@ -4744,6 +4913,8 @@ async function saveProjectSplit(pid,data){
       else{shotFailed++;try{console.warn('saveProjectSplit: shot save failed',{pid,sid})}catch(_){}}
     }
   }
+  /* 書き戻しの印を付けたあとに消えたショットの印を外す（残ると、中身が同じでも保存のたびに骨格を書き続ける） */
+  if(_lostWrite.has(pid))for(const sid of [..._lostWrite.get(pid)])if(sid!=='@skel'&&!shotFiles.has(sid))_clearLostWrite(pid,sid);
   /* メモリから消えたショットは個別ファイルも削除（v:5 では status/{sid}.json も削除）。
      【全解析修正】ファイルを消すのは削除記録（root._tomb）に載っている＝利用者が消したショットだけ。
      以前は「メモリに無い」だけで消していたため、読み込み途中・接続し直し・取り込みの誤判定で
@@ -4751,6 +4922,9 @@ async function saveProjectSplit(pid,data){
   const _tombIds=_collectTombIds();
   for(const oldId of Object.keys(shotCache)){
     if(!seenShots.has(oldId)){
+      /* 保存の途中で取り込まれた（他の人が作った）ショット：いまの手元にあるので、記録を消さない。消すと以後の変更が取り込まれず、
+         次の保存で相手の変更を上書きしてしまう */
+      if(!_tombIds.has(oldId)&&getNode(oldId))continue;
       if(_tombIds.has(oldId)){
         try{await storage.delShot(pid,oldId)}catch(_){}
         try{await storage.delStatus(pid,oldId)}catch(_){}
@@ -4835,9 +5009,8 @@ async function saveProjectSplit(pid,data){
   }
   const _baseJ=_freeze?JSON.stringify(Object.assign({},data,{nodes:allNodes})):null;
   const ok=(storage._backend(pid)==='r2')?await _saveSkeletonR2(pid,meta,shotOfNode) /* R2：最新と合流して書く（rev もその中で記録） */
-    :await storage.saveProject(pid,meta);
+    :await _saveSkeletonFolder(pid,meta,shotOfNode);                                        /* NAS：同じく合流して書く */
   if(ok!==false){
-    if(storage._backend(pid)!=='r2')_revBucket(pid).project=meta._rev;
     if(_baseJ)_splitBaseline[pid]=_baseJ;
     if(_freeze)_migrationNeeded.delete(pid); /* 分割形式で書けた */
   }
@@ -4961,6 +5134,7 @@ async function _persistNow(){
           const remoteStr=JSON.stringify({v:3,id:remote.id||e.id,name:remote.name,nodes:remote.nodes||[],submits:remote.submits||[]});
           if(remoteStr!==baseline){
             try{await storage.backupCurrentProjectFile(e.id,nowIso().replace(/[:.]/g,'-'))}catch(_){}
+            data=projectData(e.id)||data; /* 退避を書いている間に手元で変わった分（作ったばかりのショットなど）も含める。以前は画面からも消えていた */
             const merged=_merge3(JSON.parse(baseline),data,remote);
             applyMergedIntoDB(e.id,merged);
             data=projectData(e.id);ps=JSON.stringify(data);
@@ -5150,7 +5324,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.14.003';
+const APP_VERSION='2026.12.14.004';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -6103,7 +6277,7 @@ function _looseEqual(a,b){
   };
   return JSON.stringify(norm(a))===JSON.stringify(norm(b));
 }
-/* 手元（mem）にだけあって相手のファイル（file）に無い、担当など・版・コメント・アノテがあるか（相手の削除記録にあるものは除く） */
+/* 手元（mem）にだけあって相手のファイル（file）に無い、担当など・版・コメント・アノテ・それらの削除があるか（相手の削除記録にあるものは除く） */
 function _hasOwnExtras(mem,file){
   const fm=new Map(((file&&file.nodes)||[]).map(n=>[n.id,n]));
   for(const m of ((mem&&mem.nodes)||[])){
@@ -6112,12 +6286,16 @@ function _hasOwnExtras(mem,file){
     for(const k of ['assignee','reviewer','description','thumbnail'])if(m[k]!=null&&m[k]!==''&&!(k in f))return true;
     const ids=(a,k)=>new Set((a||[]).map(x=>x&&x[k]).filter(Boolean));
     const fc=ids(f.comments,'id'),ct=ids(f._ctomb,'cId');
+    /* 自分の削除（コメント・版）がファイルに入っていない：消したものが残っていて、削除の記録も無い */
+    const mct=ids(m._ctomb,'cId'),mvt=ids(m._vtomb,'vId'),_fvt=ids(f._vtomb,'vId');
+    if([...fc].some(id=>mct.has(id)&&!ct.has(id))||(f.versions||[]).some(v=>v&&mvt.has(v.id)&&!_fvt.has(v.id)))return true;
     if((m.comments||[]).some(c=>c&&c.id&&!fc.has(c.id)&&!ct.has(c.id)))return true;
     const fv=new Map((f.versions||[]).map(v=>[v.id,v])),vt=ids(f._vtomb,'vId');
     for(const v of (m.versions||[])){
       if(!v||!v.id||vt.has(v.id))continue;
       const w=fv.get(v.id);if(!w)return true;
       const wn=ids(w.review&&w.review.notes,'id'),nt=ids(w._ntomb,'k');
+      const mnt=ids(v._ntomb,'k');if([...wn].some(id=>mnt.has(id)&&!nt.has(id)))return true; /* 消したアノテも同じ */
       if(((v.review&&v.review.notes)||[]).some(n=>n&&n.id&&!wn.has(n.id)&&!nt.has(n.id)))return true;
     }
   }
@@ -6153,6 +6331,10 @@ async function refreshFromFolders(opts){
     const _readStartAt=Date.now();
     let remote=null;try{remote=(await _readRemoteForRefresh(e.id,{full:!!opts.full})).remote}catch(_){remote=null}
     if(!remote||!Array.isArray(remote.nodes))continue;
+    /* NAS：自分の設定変更・追加が、ほぼ同時の保存で上書きされていたら、読んだ内容に足し直してから取り込む（＝画面から消さない）。
+       ファイルには、このあと自動で保存し直して戻す */
+    const _isFolder=storage._backend(e.id)!=='r2';
+    if(_isFolder&&_healSkel(e.id,remote,_readStartAt).n)_markLostWrite(e.id,'@skel');
     /* 相手側（ファイル）のショット rev。自分の記録（_revBucket）とは別の入れ物で受け取る（_hydrateShots の revSink を参照） */
     const _remoteRevSnap=Object.assign({},remote._shotRevs||{});
     /* 【同 rev 衝突】自分が最後に書いたショットが、同じ rev のまま別の書き込み ID になっている
@@ -6212,12 +6394,15 @@ async function refreshFromFolders(opts){
     /* 手元に未保存の変更がある・自分の保存と重なった回は、名簿・工程・担当などの項目を埋めない（deferFields。NAS・R2 共通）。
        「空なら埋める／長いほうの一覧を採る」処理が、外したばかりのメンバーや空にした担当を、保存前の古い内容で戻していた。
        版・コメント・新しいショットの追加だけ取り込み、項目は下の 3-way か次の取り込みに任せる。 */
+    const _idsBefore=new Set(DB.nodes.map(n=>n&&n.id));
     try{_unionRemoteIntoDB(e.id,remote,{preferRemote:clean,remoteAuthoritative:clean,deferFields:!clean&&_freezeOnSave(e.id)})}catch(_){}
     /* 今回はじめて手元に入ったショット（他の人の追加）の rev と保存基準を、読んだファイルの内容で記録する */
     try{
       const _sb=_revBucket(e.id).shots,_bm=(_saveCache.shot[e.id]=_saveCache.shot[e.id]||{}),_fp=remote._shotFp||{};
       for(const sid of Object.keys(_remoteRevSnap)){
-        if(sid in _sb||!_fp[sid]||!DB.nodes.some(n=>n&&n.id===sid))continue;
+        /* 前から手元にあったショットは対象外：旧形式（shots/ が無い）で開いている間に、他の人が新形式で保存した場合など。
+           ここで rev だけ進めると、下の 3-way 取り込みが飛ばされ、相手の変更が画面に出ないまま次の保存で上書きしてしまう */
+        if(sid in _sb||_idsBefore.has(sid)||!_fp[sid]||!DB.nodes.some(n=>n&&n.id===sid))continue;
         _sb[sid]=_remoteRevSnap[sid]|0;if(_bm[sid]==null)_bm[sid]=_fp[sid];
       }
     }catch(_){}
@@ -6289,8 +6474,9 @@ async function refreshFromFolders(opts){
     /* 【修正 v.043】プロジェクト設定（ルートノード：工程テンプレート・工程色・ステータス・メンバー・名前など）も
        同じ 3-way マージ（基準＝前回の保存/読み込み時の骨格）で取り込む。以前は stages/statuses/members/shotsParentIds を
        未保存の変更が無いときだけ取り込み、工程テンプレート・工程色などはリロードするまで古い表示のままだった。
-       自分の保存と読み込みが重なった回・骨格の rev が手元の記録より古い回は見送る。書き込みなし（メモリと保存基準のみ）。 */
-    if(_persistGen===_genAtStart&&!_persistBusy&&((remote._rev|0)>=((_loadedRev[e.id]&&_loadedRev[e.id].project)|0))){
+       自分の保存と読み込みが重なった回・（R2 だけ）骨格の rev が手元の記録より古い回は見送る。書き込みなし（メモリと保存基準のみ）。
+       NAS の rev は、古い版を使っている人が保存すると小さくなることがあるので見ない（以前はその人の設定変更が、開き直すまで出なかった） */
+    if(_persistGen===_genAtStart&&!_persistBusy&&(_isFolder||(remote._rev|0)>=((_loadedRev[e.id]&&_loadedRev[e.id].project)|0))){
       try{
         const _blJ=_saveCache.proj[e.id];
         const rRoot=(remote.nodes||[]).find(n=>n&&n.id===e.id);
@@ -7164,7 +7350,7 @@ async function connectProjectFlow(){
      R2 参加（connectR2ProjectById）と同じく、ショット・サブミット・ステータスまで読み込んだデータを DB に入れ、
      baseline を種付けして REG だけ保存する（次の通常保存は「変更なし」として何も書かない）。 */
   /* 同じプロジェクトを開き直す場合に備え、古いキャッシュ・rev 記録を捨ててから読み直す */
-  try{delete _saveCache.proj[data.id];delete _saveCache.shot[data.id];delete _saveCache.submit[data.id];delete _saveCache.reels[data.id];delete _loadedRev[data.id];}catch(_){}
+  try{delete _saveCache.proj[data.id];delete _saveCache.shot[data.id];delete _saveCache.submit[data.id];delete _saveCache.reels[data.id];delete _loadedRev[data.id];delete _mySkelWrites[data.id];}catch(_){}
   let full=null;try{full=await storage.loadProject(data.id)}catch(_){full=null}
   if(!full||!Array.isArray(full.nodes)){
     toast('プロジェクトのデータを読み込めませんでした。フォルダの接続を確認してから、もう一度お試しください。');
@@ -7228,7 +7414,7 @@ async function disconnectProject(id){
   /* 【全解析修正】ショット・サブミットのキャッシュと rev 記録も破棄（残っていると、同じセッションで再接続したときに
      「読み込み済み」と誤認した保存経路に入り、未読込のサブミットを削除する原因になっていた） */
   delete _saveCache.shot[id];delete _saveCache.submit[id];delete _saveCache.access[id];delete _loadedRev[id];
-  delete _myShotWrite[id];delete _mySubWrite[id];
+  delete _myShotWrite[id];delete _mySubWrite[id];delete _mySkelWrites[id];
   delete _refreshCache[id];try{delete storage._statusFileCache[id]}catch(_){}
   storage.projHandles.delete(id);
   /* REG から外した後の保存は registry だけ（このプロジェクトのフォルダには書かない） */
@@ -16622,16 +16808,16 @@ function renderProjectLock(s,root){
         if(!res.ok){fail();return}
         /* Phase 2/3 Issue A：暗号化プロジェクトが分割形式(v>=4)なら shots/ と submits/ を個別復号でハイドレート */
         try{await storage._hydrateShots(root.id,res.data);await storage._hydrateSubmits(root.id,res.data);
-          /* R2：ステータスの正は status/ にある（骨格の値は控えで古いことがある） */
-          if(storage._backend(root.id)==='r2')await storage._hydrateStatuses(root.id,res.data);
+          /* ステータスの正は status/ にある（骨格の値は控えで古いことがある） */
+          await storage._hydrateStatuses(root.id,res.data);
         }catch(_){}
         loadDecryptedIntoDB(root.id,res.data);
-        /* R2：読み込んだ直後の内容を保存基準にする（await を挟まない）。基準が無いまま保存すると、合流保存が
+        /* 読み込んだ直後の内容を保存基準にする（await を挟まない。v.2026.12.14.004 から NAS も合流保存なので同じ）。基準が無いまま保存すると、合流保存が
            「自分が外したメンバー・消した項目」を相手の追加と区別できず、元に戻してしまう */
-        if(storage._backend(root.id)==='r2')seedProjBaseline(root.id);
+        seedProjBaseline(root.id);
         /* Phase 2/3 Issue I：暗号化かつ旧形式(v<4) → 分割移行モーダルを提示（次回 persist で新形式に書き出し） */
         if(!res.data.v||res.data.v<4){_migrationNeeded=_migrationNeeded||new Set();_migrationNeeded.add(root.id);setTimeout(()=>{try{offerPhase2Migration()}catch(_){}},500)}
-        try{const rls=await storage.loadReels(root.id);if(Array.isArray(rls)){for(const r of rls)if(!DB.reels.some(x=>x.id===r.id))DB.reels.push(r);if(storage._backend(root.id)==='r2')_saveCache.reels[root.id]=JSON.stringify((DB.reels||[]).filter(r=>(r.projectId||reelProjectId(r))===root.id))}}catch(_){}
+        try{const rls=await storage.loadReels(root.id);if(Array.isArray(rls)){for(const r of rls)if(!DB.reels.some(x=>x.id===r.id))DB.reels.push(r);_saveCache.reels[root.id]=JSON.stringify((DB.reels||[]).filter(r=>(r.projectId||reelProjectId(r))===root.id))}}catch(_){}
         markUnlocked(root.id);render();resolveThumbs();
       }else if(await verifyPass(root,inp.value)){
         /* 旧・ハッシュゲート方式：解錠時に暗号化方式へ移行（次回保存から暗号化される） */
@@ -24927,7 +25113,7 @@ window.addEventListener('beforeunload',e=>{
   /* 【恒久対策 v072】_persistBusy>0 = バックグラウンドで shot/project 保存が進行中。
      ここで離脱するとステータス変更等が消える可能性があるので unload 警告。 */
   /* v.035：ステータス保存の再試行待ち（_statusRetry）が残っている間も離脱を警告する */
-  if((_dirtyTaskNotes&&_dirtyTaskNotes.size>0)||_persistBusy>0||_statusRetry.size>0||_statusChain.size>0||_unsavedProj.size>0||(typeof window._annoUnsaved==='function'&&window._annoUnsaved())){e.preventDefault();e.returnValue='';return ''}
+  if((_dirtyTaskNotes&&_dirtyTaskNotes.size>0)||_persistBusy>0||_statusRetry.size>0||_statusChain.size>0||_unsavedProj.size>0||_lostWrite.size>0||(typeof window._annoUnsaved==='function'&&window._annoUnsaved())){e.preventDefault();e.returnValue='';return ''}
 });
 let dragDepth=0;
 /* レビューページ表示中のみ D&D アップロードを受け付ける。
