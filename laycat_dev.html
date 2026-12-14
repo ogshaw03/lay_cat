@@ -625,7 +625,7 @@ button .ico,.tree-row .ico,.hs-item .ico,.tl-title .ico,.breadcrumb .ico,.type-c
 .log-side-head{font-family:var(--font-head);font-size:10px;font-weight:700;letter-spacing:1px;color:var(--text3);text-transform:uppercase;padding:10px 12px 4px}
 .log-side-list{flex:1;overflow-y:auto;padding:8px 12px;display:flex;flex-direction:column;gap:8px}
 .log-side .log-note-input{padding:10px 12px;border-top:1px solid var(--border)}
-.note-shot{width:100%;display:block;border:1px solid var(--border);border-radius:6px;margin-top:6px;background:#000;cursor:pointer}
+.note-shot{width:100%;display:block;border:1px solid var(--border);border-radius:6px;margin-top:6px;background:#000;cursor:zoom-in}
 .log-item{background:var(--bg2);border:1px solid var(--border);border-radius:12px;overflow:hidden;transition:border-color .15s;position:relative}
 /* 工程バッジ：統合表示時に各アイテムがどの工程のものかを示す（右上に配置）。
    現在の工程は塗り、他工程は枠のみ＋クリックでその工程ページへ遷移。
@@ -4699,7 +4699,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.02.005';
+const APP_VERSION='2026.12.14.001';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -11173,7 +11173,7 @@ function shotCommentInput(cur){
    - container 内の sendBtn の直前に「＋」ボタンを差し込み、押下で <input type=file accept=image/*> を開く。
    - container の先頭に添付プレビュー枠（サムネ＋× 削除）を差し込む。
    - textarea にペーストイベントを付け、クリップボードの image/* を取り込む。
-   - 添付画像は最大辺 opts.maxSide（既定 800px）にリサイズして dataURL 化、`ta._attachImg` に格納。
+   - 添付画像は _attachResizeImage で最大辺 1920px までに縮めて dataURL 化、`ta._attachImg` に格納。
    - 返り値：{attached, clear}。送信側は attached() で dataURL を取り、note.attachImg として保存後 clear()。 */
 /* コメント入力欄（アノテ窓・REEL 共通）の高さの扱い。
    以前は高さが最大 140px で、何行書いても 3 行ほどしか見えず小さな枠の中でスクロールし、
@@ -11314,7 +11314,7 @@ function makeGridOverlay(doc,opts){
   return {svg,control,place};
 }
 function attachImagePasteToInput(container,ta,sendBtn,opts){
-  opts=opts||{};const maxSide=opts.maxSide||800;
+  opts=opts||{};
   const fi=document.createElement('input');fi.type='file';fi.accept='image/*';fi.style.display='none';
   const plus=document.createElement('button');plus.type='button';plus.className='btn btn-ghost btn-sm';
   plus.textContent='＋';plus.title='画像を添付（クリップボードからのペーストも可）';
@@ -11331,7 +11331,7 @@ function attachImagePasteToInput(container,ta,sendBtn,opts){
   rm.onclick=doClear;preview.appendChild(rm);
   const setAttach=async(file)=>{
     if(!file||!file.type||!/^image\//i.test(file.type||'')){toast('画像ファイルのみ添付できます');return}
-    try{const du=await _noteResizeImage(file,maxSide);ta._attachImg=du;pimg.src=du;preview.style.display=''}
+    try{const du=await _attachResizeImage(file);ta._attachImg=du;pimg.src=du;preview.style.display=''}
     catch(_){toast('画像の読み込みに失敗しました')}
   };
   fi.onchange=()=>{const f=fi.files&&fi.files[0];if(f)setAttach(f);fi.value=''};
@@ -11352,6 +11352,30 @@ function attachImagePasteToInput(container,ta,sendBtn,opts){
   else container.appendChild(plus);
   container.appendChild(fi);
   return {attached:()=>ta._attachImg||null,clear:doClear};
+}
+/* canvas を WebP の dataURL にする（同じ見た目で JPEG・PNG より小さい。透過も残る）。WebP で書き出せない環境は JPEG */
+function _canvasPhoto(c,q){
+  const w=c.toDataURL('image/webp',q);
+  return /^data:image\/webp/i.test(w)?w:c.toDataURL('image/jpeg',q);
+}
+/* コメントに添付する画像（貼り付け・ファイル選択）を縮めて dataURL 化する。拡大表示でも文字や線が読めるよう最大辺 1920px。
+   ノートと一緒に shots/{sid}.json に入るので、大きくなりすぎるときは画質→大きさの順に下げる（目安 600KB）。
+   以前は最大辺 800px で、貼り付けた PNG は PNG のまま入っていた（小さいのに容量は大きかった） */
+async function _attachResizeImage(file){
+  const url=URL.createObjectURL(file);
+  try{
+    const img=await new Promise((res,rej)=>{const im=new Image();im.onload=()=>res(im);im.onerror=()=>rej(new Error('image load failed'));im.src=url});
+    const iw=img.naturalWidth||1,ih=img.naturalHeight||1;
+    let out='';
+    for(const [side,q] of [[1920,0.85],[1920,0.72],[1600,0.72],[1280,0.7]]){
+      const k=Math.min(1,side/Math.max(iw,ih));
+      const c=document.createElement('canvas');c.width=Math.max(1,Math.round(iw*k));c.height=Math.max(1,Math.round(ih*k));
+      const x=c.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(img,0,0,c.width,c.height);
+      out=_canvasPhoto(c,q);
+      if(out.length<=600*1024)break;
+    }
+    return out;
+  }finally{try{URL.revokeObjectURL(url)}catch(_){}}
 }
 /* NOTE 画像を最大辺 maxSide にリサイズして dataURL 化。透過 PNG は PNG のまま、
    それ以外は JPEG 80% 品質で保存サイズを抑える。node.note (HTML 文字列) に埋め込まれるので
@@ -12669,41 +12693,121 @@ function _paintNoteTrace(ctx,W,H,trace){
   if(!(a>0))return;
   ctx.save();ctx.globalAlpha=a;ctx.fillStyle='#fff';ctx.fillRect(0,0,W,H);ctx.restore();
 }
+const _noteShotKey=(shot,n)=>shot.fileRef+'|'+(n.time||'')+'|'+(n.frame||0);
+/* 動画の該当フレーム＋トレペ＋線を 1 枚の JPEG（dataURL）にする。widthOf(動画の横幅)＝出力の横幅 */
+function _renderNoteShot(url,shot,n,widthOf,q,timeout){
+  return new Promise(res=>{
+    const vd=document.createElement('video');vd.muted=true;vd.preload='auto';
+    const to=setTimeout(()=>{res(null);try{vd.removeAttribute('src')}catch(_){}},timeout||5000);
+    vd.onloadedmetadata=()=>{try{vd.currentTime=(n.frame||0)/(shot.fps||24)+0.0001}catch(_){clearTimeout(to);res(null)}};
+    vd.onseeked=()=>{
+      clearTimeout(to);
+      try{
+        const W=widthOf(vd.videoWidth||1),H=Math.max(2,Math.round(W*vd.videoHeight/vd.videoWidth));
+        const c=document.createElement('canvas');c.width=W;c.height=H;
+        const ctx=c.getContext('2d');ctx.imageSmoothingQuality='high';ctx.drawImage(vd,0,0,W,H);
+        _paintNoteTrace(ctx,W,H,n.trace); /* 送信時のトレペ（白レイヤー）を線の下に敷く */
+        if(n.drawing)paintStrokeList(ctx,W,H,n.drawing,1);
+        res(c.toDataURL('image/jpeg',q));
+      }catch(_){res(null)}
+      vd.removeAttribute('src');
+    };
+    vd.onerror=()=>{clearTimeout(to);res(null)};
+    vd.src=url;
+  });
+}
 function annotShotInto(cv,shot,n){
-  const key=shot.fileRef+'|'+(n.time||'')+'|'+(n.frame||0);
+  const key=_noteShotKey(shot,n);
   const paint=du=>{if(!du)return;const img=new Image();img.onload=()=>{cv.width=img.width;cv.height=img.height;cv.getContext('2d').drawImage(img,0,0)};img.src=du};
   if(shotCache.has(key)){paint(shotCache.get(key));return}
   shotQueue=shotQueue.then(async()=>{
     if(shotCache.has(key)){paint(shotCache.get(key));return}
     const url=await storage.getURL(shot.fileRef);if(!url)return;
-    const du=await new Promise(res=>{
-      const vd=document.createElement('video');vd.muted=true;vd.preload='auto';
-      const to=setTimeout(()=>res(null),5000);
-      vd.onloadedmetadata=()=>{try{vd.currentTime=(n.frame||0)/(shot.fps||24)+0.0001}catch(_){clearTimeout(to);res(null)}};
-      vd.onseeked=()=>{
-        clearTimeout(to);
-        try{
-          const W=360,H=Math.max(2,Math.round(W*vd.videoHeight/vd.videoWidth));
-          const c=document.createElement('canvas');c.width=W;c.height=H;
-          const ctx=c.getContext('2d');ctx.drawImage(vd,0,0,W,H);
-          _paintNoteTrace(ctx,W,H,n.trace); /* 送信時のトレペ（白レイヤー）を線の下に敷く */
-          if(n.drawing)paintStrokeList(ctx,W,H,n.drawing,1);
-          res(c.toDataURL('image/jpeg',0.72));
-        }catch(_){res(null)}
-        vd.removeAttribute('src');
-      };
-      vd.onerror=()=>{clearTimeout(to);res(null)};
-      vd.src=url;
-    });
+    const du=await _renderNoteShot(url,shot,n,()=>640,0.75);
     if(du)shotCache.set(key,du);
     paint(du);
   }).catch(()=>{});
+}
+/* コメントのスクショ・添付画像の拡大表示。from はクリックされた側の document（REEL は専用の窓なので、その document を渡す）。
+   REEL は画面内の小窓（iframe）なので、拡大は小窓の中ではなく LayCAT の画面全体に出す。
+   opts：thumb＝すぐ出す画像／load＝高画質の画像を作る関数（省略時は thumb だけ）。
+   ホイールで拡大・ドラッグで移動、クリックか Esc で閉じる。開いている間のキー操作は裏の窓に渡さない。 */
+function openShotZoom(from,opts){
+  from=from||document;opts=opts||{};
+  const fromWin=from.defaultView||window;
+  let inFrame=false;try{inFrame=from!==document&&!!fromWin.frameElement}catch(_){}
+  const doc=inFrame?document:from,win=inFrame?window:fromWin;
+  const keyWins=inFrame?[window,fromWin]:[win]; /* キー操作は、フォーカスが小窓側に残っていても受け取る */
+  const prev=doc.getElementById('shotZoom');if(prev&&prev._close)prev._close();
+  const mk=(tag,css,txt)=>{const x=doc.createElement(tag);x.style.cssText=css;if(txt!=null)x.textContent=txt;return x};
+  const ov=mk('div','position:fixed;inset:0;z-index:10060;background:rgba(0,0,0,.92);overflow:hidden;cursor:zoom-out;touch-action:none');ov.id='shotZoom';
+  const img=mk('img','position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;max-height:none;visibility:hidden;user-select:none;-webkit-user-select:none');
+  img.draggable=false;img.alt=opts.title||'スクショ';
+  const hint=mk('div','position:absolute;left:50%;bottom:14px;transform:translateX(-50%);padding:5px 12px;border-radius:8px;background:rgba(10,10,14,.75);color:#c8c8d4;font-size:12px;pointer-events:none;white-space:nowrap');
+  const x=mk('button','position:absolute;top:14px;right:18px;background:rgba(10,10,14,.6);border:1px solid rgba(255,255,255,.18);color:#fff;font-size:22px;line-height:1;cursor:pointer;padding:4px 12px;border-radius:8px','×');
+  x.type='button';x.title='閉じる（Esc）';
+  ov.appendChild(img);ov.appendChild(hint);ov.appendChild(x);
+  const HELP='ホイールで拡大・ドラッグで移動／クリックか Esc で閉じる';
+  let alive=true,isThumb=true,z=1,px=0,py=0; /* z＝画面に収めた大きさを 1 とした倍率、px・py＝中央からのずれ */
+  const layout=()=>{
+    const nw=img.naturalWidth,nh=img.naturalHeight;if(!nw||!nh)return;
+    const W=ov.clientWidth,H=ov.clientHeight;
+    let k=Math.min((W-32)/nw,(H-32)/nh);if(!isThumb)k=Math.min(k,2); /* 小さい画像は 2 倍まで（それ以上はホイールで） */
+    const s=k*z,w=nw*s,h=nh*s;
+    const mx=Math.max(0,(w-W)/2+40),my=Math.max(0,(h-H)/2+40);
+    px=z<=1?0:Math.max(-mx,Math.min(mx,px));py=z<=1?0:Math.max(-my,Math.min(my,py));
+    img.style.transform='translate('+((W-w)/2+px)+'px,'+((H-h)/2+py)+'px) scale('+s+')';
+    img.style.visibility='visible';ov.style.cursor=z>1?'grab':'zoom-out';
+  };
+  const show=(src,thumb)=>new Promise(res=>{
+    const pre=new Image();
+    pre.onload=()=>{if(!alive){res(false);return}img.onload=()=>{isThumb=thumb;layout();res(true)};img.src=src};
+    pre.onerror=()=>res(false);pre.src=src;
+  });
+  const onKey=e=>{e.stopImmediatePropagation();if(e.type!=='keydown')return;
+    if(e.key==='Escape'){e.preventDefault();close()}
+    else if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&!/^F\d/.test(e.key))e.preventDefault()};
+  function close(){
+    if(!alive)return;alive=false;
+    for(const w of keyWins){try{w.removeEventListener('keydown',onKey,true);w.removeEventListener('keyup',onKey,true)}catch(_){}}
+    win.removeEventListener('resize',layout);win.removeEventListener('popstate',close);
+    ov.remove();
+  }
+  ov._close=close;
+  const t0=Date.now();let drag=null,dragged=false;
+  ov.addEventListener('pointerdown',e=>{e.stopPropagation();if(e.button!==0||e.target===x)return;drag={x:e.clientX,y:e.clientY,px,py,moved:false};try{ov.setPointerCapture(e.pointerId)}catch(_){}});
+  ov.addEventListener('pointermove',e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+    if(Math.hypot(dx,dy)>4)drag.moved=true;if(!drag.moved||z<=1)return;px=drag.px+dx;py=drag.py+dy;layout();ov.style.cursor='grabbing'});
+  ov.addEventListener('pointerup',()=>{dragged=!!(drag&&drag.moved);drag=null;layout()});
+  ov.addEventListener('pointercancel',()=>{drag=null});
+  ov.addEventListener('wheel',e=>{e.preventDefault();e.stopPropagation();
+    const nz=Math.max(1,Math.min(8,z*(e.deltaY<0?1.2:1/1.2)));const k=nz/z;
+    const cx=e.clientX-ov.clientWidth/2,cy=e.clientY-ov.clientHeight/2;
+    px=cx-k*(cx-px);py=cy-k*(cy-py);z=nz;layout()},{passive:false});
+  x.onclick=e=>{e.stopPropagation();close()};
+  ov.addEventListener('click',e=>{e.stopPropagation();const m=dragged;dragged=false;
+    if(!m&&Date.now()-t0>300)close()}); /* 動かした直後と、サムネのダブルクリックの 2 回目では閉じない */
+  for(const w of keyWins){w.addEventListener('keydown',onKey,true);w.addEventListener('keyup',onKey,true)}
+  win.addEventListener('resize',layout);win.addEventListener('popstate',close);
+  (doc.body||doc.documentElement).appendChild(ov);
+  try{if(from.activeElement&&from.activeElement!==from.body)from.activeElement.blur()}catch(_){}
+  (async()=>{
+    hint.textContent=opts.load?'読み込み中…':HELP;
+    const first=opts.thumb?show(opts.thumb,!!opts.load):Promise.resolve(false);
+    if(!opts.load){if(!(await first)&&alive)hint.textContent='画像を表示できませんでした';return}
+    let du=null;try{du=await opts.load()}catch(_){}
+    const had=await first;if(!alive)return;
+    const ok=du?await show(du,false):false;if(!alive)return;
+    hint.textContent=ok?HELP:(had?'高画質の画像を作れませんでした（縮小版を表示しています）':'画像を表示できませんでした');
+  })();
 }
 
 /* 画像（EXR 含む）用のアノテスクショ：現在の <img> ソース + 描画ストローク を合成した JPEG dataURL を返す。
    ・画像は動画のようにフレーム再現できない（EXR は特にレイヤー切替中の状態を後から再現不可）ので
      送信の瞬間に「見えていたもの」をスクショとしてノートに焼き込む。
-   ・生成した dataURL はサイズを抑えるため長辺 720px までにリサイズする。 */
+   ・生成した dataURL はサイズを抑えるため長辺 maxSide（既定 720px）までにリサイズする。
+     通常の画像は拡大表示のたびに元画像から作り直せるので 720px のまま。後から再現できない EXR だけ大きく残す（EXR_SHOT_SIDE）。 */
+const EXR_SHOT_SIDE=1600;
 async function annotImageShotFromImg(imgEl,drawing,maxSide,trace){
   maxSide=maxSide||720;
   return new Promise(res=>{
@@ -12721,7 +12825,7 @@ async function annotImageShotFromImg(imgEl,drawing,maxSide,trace){
           const ctx=c.getContext('2d');ctx.drawImage(im,0,0,W,H);
           _paintNoteTrace(ctx,W,H,trace); /* 送信時のトレペ（白レイヤー）を線の下に敷く */
           if(drawing&&drawing.length)paintStrokeList(ctx,W,H,drawing,1);
-          res(c.toDataURL('image/jpeg',0.72));
+          res(maxSide>720?_canvasPhoto(c,0.85):c.toDataURL('image/jpeg',0.72));
         }catch(_){res(null)}
       };
       im.onerror=()=>res(null);
@@ -12955,14 +13059,17 @@ function buildFrameNotes(pending,opts){
     }
     target.attachImg=attachImg;
   }
-  /* 送信時のトレペ（白レイヤー）の濃さ（0〜100）を、描画を含むノートに残す。コメント欄のサムネで
-     描いたときと同じ見た目（白レイヤーの上に線）にするため。0 のときは付けない（従来どおり） */
+  /* 送信時のトレペ（白レイヤー）の濃さ（0〜100）を、描画を含むノートと画像を添付したノートに残す。コメント欄のサムネで
+     描いたときと同じ見た目（白レイヤーの上に線）にし、コメントからそのフレームへ飛んだときに同じ濃さを再現するため。
+     0 のときは付けない（従来どおり） */
   const _tr=Math.max(0,Math.min(100,parseInt(opts.trace)||0));
-  if(_tr>0)for(const n of notes)if(n.drawing&&n.drawing.length)n.trace=_tr;
+  if(_tr>0)for(const n of notes)if((n.drawing&&n.drawing.length)||(n.attachImg&&n.frame!=null))n.trace=_tr;
   for(const n of notes)if(!n.id)n.id=newId('nt'); /* #2: 新規noteに安定IDを付与（マージはid優先→内容キーでフォールバック。既存のid無しデータは従来どおり内容キーで突合されるため、ランダムidの後埋めはしない） */
   return notes;
 }
-/* 共通コメントブロック（編集・削除・フレームジャンプ・アノテスクショ対応） */
+/* 共通コメントブロック（編集・削除・フレームジャンプ・アノテスクショ対応）。
+   スクショ・添付画像の部分をクリック＝拡大表示、それ以外をクリック＝該当フレームへ（opts.onSeek(frame, note)）。
+   opts.doc：このブロックを置く document（REEL は専用の窓の document を渡す。省略時はこの画面） */
 function noteBlock(v,n,opts){
   opts=opts||{};
   const note=el('div','log-note');
@@ -12975,14 +13082,14 @@ function noteBlock(v,n,opts){
       const t=e.target;const tag=t&&t.tagName;
       if(tag==='BUTTON'||tag==='A'||tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;
       if(t&&t.closest&&(t.closest('button')||t.closest('a')||t.closest('textarea')||t.closest('input')||t.closest('select')||t.closest('.frame-chip')||t.closest('.note-shot')))return;
-      opts.onSeek(n.frame);
+      opts.onSeek(n.frame,n);
     });
   }
   const m=el('div','m');
   m.appendChild(el('span',null,n.author+'・'+fmt(n.time)+(n.edited?'（編集済）':'')));
   if(n.frame!=null){
     const fc=el('span','frame-chip'+(opts.onSeek?' link':''),'F'+n.frame);
-    if(opts.onSeek)fc.onclick=()=>opts.onSeek(n.frame);
+    if(opts.onSeek)fc.onclick=()=>opts.onSeek(n.frame,n);
     fc.title='フレーム '+n.frame;
     m.appendChild(fc);
   }
@@ -12999,28 +13106,29 @@ function noteBlock(v,n,opts){
   note.appendChild(m);note.appendChild(t);
   /* アノテーション付きフレームのスクショをコメントに表示（noShot＝記入せず送信した描画のみは省略） */
   if(opts.shot&&opts.shot.isVideo&&n.drawing&&n.drawing.length&&!n.noShot){
-    const cv=el('canvas','note-shot');cv.width=16;cv.height=9;cv.title='F'+(n.frame||0)+' のアノテーション';
-    if(opts.onSeek&&n.frame!=null)cv.onclick=()=>opts.onSeek(n.frame);
+    const cv=el('canvas','note-shot');cv.width=16;cv.height=9;cv.title='F'+(n.frame||0)+' のアノテーション（クリックで拡大）';
+    /* 拡大表示は動画から元の解像度で作り直す（小さい動画でも線がなめらかに見えるよう横 1280px 以上） */
+    cv.onclick=()=>openShotZoom(opts.doc,{thumb:shotCache.get(_noteShotKey(opts.shot,n)),title:'F'+(n.frame||0),load:async()=>{
+      const url=await storage.getURLRetry(opts.shot.fileRef,2);
+      return url?_renderNoteShot(url,opts.shot,n,w=>Math.max(1280,Math.min(2560,w)),0.92,15000):null}});
     note.appendChild(cv);
     annotShotInto(cv,opts.shot,n);
   }
   /* 画像アイテムのスクショ（送信時に焼き込んだ imgShot dataURL）を表示 */
   else if(n.imgShot){
-    const im=el('img','note-shot');im.src=n.imgShot;im.alt='送信時のスクショ';im.title='送信時にビューをスクショ保存';
+    const im=el('img','note-shot');im.src=n.imgShot;im.alt='送信時のスクショ';im.title='送信時にビューをスクショ保存（クリックで拡大）';
+    /* 通常の画像は元画像から作り直して大きく見せる。EXR は当時のレイヤー・露出を再現できないので保存済みのスクショのまま */
+    const _exr=v.exr||isExrRef(v.file)||isExrSeqVersion(v);
+    im.onclick=()=>openShotZoom(opts.doc,{thumb:n.imgShot,title:'送信時のスクショ',load:_exr?null:async()=>{
+      const url=await storage.getURLRetry(v.file,2);
+      return url?annotImageShotFromImg({src:url},n.drawing||[],2560,n.trace):null}});
     note.appendChild(im);
   }
   /* v.042：ユーザーがコメント入力欄で添付した画像（クリップボード or ファイル選択）を表示 */
   if(n.attachImg){
-    const im2=el('img','note-shot');im2.src=n.attachImg;im2.alt='添付画像';im2.title='コメントに添付された画像';
-    im2.style.cssText='cursor:zoom-in';
-    /* 修正：document.write で文字列連結すると attachImg の内容で HTML を差し込めたため（XSS）、
-       createElement で img を作り、src は data:image/ で始まる値だけを許可する */
-    im2.onclick=()=>{try{
-      const src=String(n.attachImg||'');
-      if(!/^data:image\//i.test(src))return;
-      const w=window.open('','_blank');
-      if(w){const d=w.document;const img=d.createElement('img');img.src=src;img.style.maxWidth='100%';(d.body||d.documentElement).appendChild(img);}
-    }catch(_){}};
+    const im2=el('img','note-shot');im2.src=n.attachImg;im2.alt='添付画像';im2.title='コメントに添付された画像（クリックで拡大）';
+    /* 以前は別タブに開いていた。src は data:image/ で始まる値だけを許可する */
+    im2.onclick=()=>{const src=String(n.attachImg||'');if(/^data:image\//i.test(src))openShotZoom(opts.doc,{thumb:src,title:'添付画像'})};
     note.appendChild(im2);
   }
   ed.onclick=()=>{
@@ -13204,7 +13312,7 @@ function logItem(node,v){
   const refresh=async()=>{await persist();renderBody();resolveThumbs()};
   /* v.047：フレームコメントクリックは「そのフレームで FB（アノテ窓）を開く」挙動に変更。
      ドキュメント側の動画をインラインでスクラブしていた seekInline は撤去。 */
-  const seekInline=v.type==='video'?f=>{try{openReview(node.id,v.id,{frame:f|0})}catch(_){}}:null;
+  const seekInline=v.type==='video'?(f,n)=>{try{openReview(node.id,v.id,{frame:f|0,note:n})}catch(_){}}:null;
   const shot={fileRef:v.file,fps:v.fps||24,isVideo:v.type==='video'};
   /* フレームコメント（frameあり）→ 動画の右側 */
   const side=el('div','log-side');
@@ -16657,6 +16765,7 @@ function openReview(nodeId,versionId,opts){
      ショートショットキー判定より前に必要。const は TDZ があるので早めに宣言） */
   const isSeq=isExrSeqVersion(v);
   const isPlayable=isVideo||isSeq;
+  const _imgShotSide=(isSeq||v.exr||isExrRef(v.file))?EXR_SHOT_SIDE:null; /* 画像版の送信時スクショの大きさ（EXR だけ大きく残す） */
   /* #11：別のレビューを開く操作でも、開いている窓に未送信（入力中コメント・添付・下書き・画像版の描画）があれば確認。
      キャンセル時は今の窓を残し、ハッシュも元に戻す。 */
   if(_fbCleanup){
@@ -17583,7 +17692,7 @@ function openReview(nodeId,versionId,opts){
     media.addEventListener('loadedmetadata',()=>{
       setupDuration();fit();sync(true);
       /* v.047：opts.frame があれば初期表示フレームへジャンプ（フレームコメントクリックからの起動用） */
-      if(opts&&Number.isFinite(opts.frame)){try{media.pause();seekRT(Math.max(0,Math.min(totalFrames-1,opts.frame|0)))}catch(_){}}
+      if(opts&&Number.isFinite(opts.frame)){try{media.pause();seekRT(Math.max(0,Math.min(totalFrames-1,opts.frame|0)));_holdTrace(opts.note)}catch(_){}}
     });
     media.addEventListener('seeked',()=>{clearTimeout(seekGuard);seekBusy=false;if(seekPend>=0){const p=seekPend;seekPend=-1;seekRT(p)}else snapToFrame()});
     /* 範囲設定状態に合わせて media.loop を更新（範囲設定時は自前ループを使うため HTML5 loop 無効） */
@@ -17829,6 +17938,18 @@ function openReview(nodeId,versionId,opts){
 
   /* --- アノテーション描画（表示フレーム数・ゴースト・レイヤー・トレペ対応） --- */
   let ghostOn=false,annotVisible=true,traceOp=0,activeLayer=1;
+  function _setTrace(p){traceOp=p;trace.style.opacity=p/100;traceBtn.textContent='トレペ '+p+'%'}
+  /* コメントをクリックして飛んだフレームでは、送信時のトレペの濃さを再現する。そのコメントの表示範囲から離れたら
+     自分で設定していた濃さに戻す。トレペボタンを押したら、以降はその濃さを使う（保存はしない） */
+  let _traceHold=null; /* {back:戻す濃さ, from, to} */
+  function _releaseTrace(){if(_traceHold){const b=_traceHold.back;_traceHold=null;_setTrace(b)}}
+  function _holdTrace(n){
+    const p=Math.max(0,Math.min(100,parseInt(n&&n.trace)||0));
+    if(!(p>0)){_releaseTrace();return}
+    const back=_traceHold?_traceHold.back:traceOp,f=dispFrame();
+    _traceHold={back,from:f,to:Math.max(f,(n.frame||0)+(parseInt(n.dur)||1)-1)};_setTrace(p);
+  }
+  function seekNote(f,n){seekFrame(f);_holdTrace(n)}
   const layerVis=[true,true,true,true,true];
   const GHOST_RANGE=3;
   const durOf=n=>{const d=parseInt(n.dur);return isNaN(d)?1:d};
@@ -17899,7 +18020,7 @@ function openReview(nodeId,versionId,opts){
        画像版は送信時に焼き込んだスクショ（imgShot）も描き直す（書き足し送信と同じく今の表示を使う） */
     for(const n of touched){
       try{shotCache.delete(v.file+'|'+(n.time||'')+'|'+(n.frame||0))}catch(_){}
-      if(!isVideo&&n.imgShot&&v.review.notes.includes(n)){try{const du=await annotImageShotFromImg(media,n.drawing||[],null,n.trace);if(du)n.imgShot=du}catch(_){}}
+      if(!isVideo&&n.imgShot&&v.review.notes.includes(n)){try{const du=await annotImageShotFromImg(media,n.drawing||[],_imgShotSide,n.trace);if(du)n.imgShot=du}catch(_){}}
     }
     if(renum){
       layerVis.splice(i-1,1);layerVis.push(true);
@@ -17932,7 +18053,7 @@ function openReview(nodeId,versionId,opts){
     }
   }
   eyeBtn.onclick=()=>{annotVisible=!annotVisible;eyeBtn.classList.toggle('active',annotVisible);eyeBtn.textContent=annotVisible?'👁':'—';drawAll()};
-  traceBtn.onclick=()=>{traceOp=(traceOp+25)%125;trace.style.opacity=traceOp/100;traceBtn.textContent='トレペ '+traceOp+'%'};
+  traceBtn.onclick=()=>{_traceHold=null;_setTrace((traceOp+25)%125)};
   function paintStrokes(ctx,list,alpha){paintStrokeList(ctx,canvas.width,canvas.height,list,alpha)}
   function drawAll(){
     const ctx=canvas.getContext('2d');ctx.clearRect(0,0,canvas.width,canvas.height);
@@ -18955,6 +19076,7 @@ function openReview(nodeId,versionId,opts){
     if(!alive)return; /* この窓が閉じられていればループを止める（再オープンで同名 #fbOverlay が居てもゾンビ化しない） */
     if(isVideo){
       const f=dispFrame();
+      if(_traceHold&&(f<_traceHold.from||f>_traceHold.to))_releaseTrace();
       if(f!==lastFrame||force){lastFrame=f;refreshView();try{paintCurrentHighlight()}catch(_){}}
       if(cmpOn&&bVid&&!media.paused&&!scrubbing)cmpFrameSync(); /* 再生中は毎フレーム B を A の現在フレームへ精密シーク（速度は変えない） */
       requestAnimationFrame(()=>sync(false));
@@ -18973,13 +19095,13 @@ function openReview(nodeId,versionId,opts){
         const t=e.target;const tag=t&&t.tagName;
         if(tag==='BUTTON'||tag==='A'||tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;
         if(t&&t.closest&&(t.closest('button')||t.closest('.frame-chip')))return;
-        seekFrame(n.frame);
+        seekNote(n.frame,n);
       });
     }
     const m=el('div','m');
     m.appendChild(el('span','draft-chip','未保存'));
     m.appendChild(el('span',null,(n.author||'-')+'・'+fmt(n.time)));
-    if(n.frame!=null){const fc=el('span','frame-chip'+(isVideo?' link':''),'F'+n.frame);if(isVideo)fc.onclick=()=>seekFrame(n.frame);m.appendChild(fc)}
+    if(n.frame!=null){const fc=el('span','frame-chip'+(isVideo?' link':''),'F'+n.frame);if(isVideo)fc.onclick=()=>seekNote(n.frame,n);m.appendChild(fc)}
     if(n.drawing&&n.drawing.length)m.appendChild(el('span','frame-chip','✎ 描画'));
     const acts=el('span','note-acts');
     const del=el('button','na','✕');del.title='この送信を取り消す';del.onclick=()=>{drafts=drafts.filter(x=>x!==n);renderNotes();drawAll();drawTimeline();updSubmit()};
@@ -19009,7 +19131,7 @@ function openReview(nodeId,versionId,opts){
     if(!shown.length&&!drafts.length&&!uc)list.appendChild(el('div','log-empty-note','コメントはまだありません。'));
     const refresh=async()=>{await persist();renderNotes();drawAll();drawTimeline()};
     const shotForNote={fileRef:v.file,fps:v.fps||24,isVideo};
-    for(const n of shown)list.appendChild(noteBlock(v,n,{refresh,onSeek:isVideo?seekFrame:null,shot:shotForNote}));
+    for(const n of shown)list.appendChild(noteBlock(v,n,{refresh,onSeek:isVideo?seekNote:null,shot:shotForNote}));
     /* drafts は末尾固定（未保存の視認性を優先） */
     const dsorted=drafts.slice().sort((a,b)=>(((a.frame==null?1e9:a.frame))-((b.frame==null?1e9:b.frame))));
     for(const n of dsorted)list.appendChild(draftBlock(n));
@@ -19056,7 +19178,7 @@ function openReview(nodeId,versionId,opts){
     if(!isVideo){
       for(const n of notes){
         if(n.drawing&&n.drawing.length){
-          const shotDU=await annotImageShotFromImg(media,n.drawing,null,n.trace);
+          const shotDU=await annotImageShotFromImg(media,n.drawing,_imgShotSide,n.trace);
           if(shotDU)n.imgShot=shotDU;
           break; /* 画像タイプは 1 ビュー、drawing は 1 ノートに集約されるはず */
         }
@@ -19085,7 +19207,7 @@ function openReview(nodeId,versionId,opts){
       if(!isVideo){
         for(const n of notes){
           if(n.drawing&&n.drawing.length){
-            const shotDU=await annotImageShotFromImg(media,n.drawing,null,n.trace);
+            const shotDU=await annotImageShotFromImg(media,n.drawing,_imgShotSide,n.trace);
             if(shotDU)n.imgShot=shotDU;
             break;
           }
@@ -19156,7 +19278,7 @@ function openReview(nodeId,versionId,opts){
           /* 画像モード：imgShot を再焼き込み */
           if(!isVideo){
             try{
-              const shotDU=await annotImageShotFromImg(media,n.drawing,null,n.trace);
+              const shotDU=await annotImageShotFromImg(media,n.drawing,_imgShotSide,n.trace);
               if(shotDU)n.imgShot=shotDU;
             }catch(_){}
           }
@@ -21130,7 +21252,7 @@ function openReel(){
    +'.btn-primary{background:#ececf0;color:#16161a;border-color:#ececf0}'
    +'.btn-sm{padding:4px 9px;font-size:12px}'
    +'.btn-ghost{border:1px solid #2a2a2f;color:#9a9aaa}'
-   +'.note-shot{width:100%;display:block;border:1px solid #2a2a2f;border-radius:6px;margin-top:6px;background:#000}'
+   +'.note-shot{width:100%;display:block;border:1px solid #2a2a2f;border-radius:6px;margin-top:6px;background:#000;cursor:zoom-in}'
    +'.hd{border-bottom:1px solid;border-image:linear-gradient(135deg,#5cc7ef,#7a5cff) 1;box-shadow:0 1px 10px rgba(96,165,255,.14)}'
    /* メニューバー（AE/Maya風のFileメニュー） */
    +'.menubar{display:flex;align-items:center;gap:2px;padding:1px 6px;background:#0b0b0d;border-bottom:1px solid #2a2a2f;position:relative;z-index:60}'
@@ -21220,6 +21342,17 @@ function openReel(){
   const anno=ce(d,'canvas');anno.style.cssText='position:absolute;z-index:5;cursor:crosshair;touch-action:none;pointer-events:none';
   ztrans.appendChild(anno);
   let rGhost=false,rTraceOp=0;
+  /* コメントから飛んだフレームでは送信時のトレペの濃さを再現し、離れたら自分の設定に戻す（アノテ窓の _holdTrace と同じ） */
+  let _traceHoldR=null;
+  function _setTraceR(p){rTraceOp=p;trace.style.opacity=p/100;traceB.textContent='トレペ '+p+'%'}
+  function _releaseTraceR(){if(_traceHoldR){const b=_traceHoldR.back;_traceHoldR=null;_setTraceR(b)}}
+  function seekNoteR(n){
+    video.pause();seekRTr(n.frame);
+    const p=Math.max(0,Math.min(100,parseInt(n.trace)||0));
+    if(!(p>0)){_releaseTraceR();return}
+    const back=_traceHoldR?_traceHoldR.back:rTraceOp,f=dispF();
+    _traceHoldR={back,from:f,to:Math.max(f,(n.frame||0)+(parseInt(n.dur)||1)-1)};_setTraceR(p);
+  }
   const RZ={s:1,x:0,y:0,rot:0,flip:1,hand:false,panning:false,zooming:false,spinning:false,px:0,py:0,sx0:0,sr0:0,zx0:0,zs0:1,zcx:0,zcy:0};
   /* Space キー押下フラグ（アノテ窓と統一：Space+ドラッグ=パン/Shift/Ctrl 併用で回転/ズーム、Space タップ=再生） */
   let spaceDown=false,spaceDrag=false;
@@ -21634,13 +21767,13 @@ function openReel(){
         /* 除外セットは noteBlock（送信済みブロック共通）と統一：将来メンションチップや編集 UI が
            内部に生えたときの誤シークを防ぐ */
         if(t&&t.closest&&(t.closest('button')||t.closest('a')||t.closest('textarea')||t.closest('input')||t.closest('select')||t.closest('.frame-chip')||t.closest('.note-shot')))return;
-        video.pause();seekRTr(n.frame);
+        seekNoteR(n);
       });
     }
     const m=ce(d,'div','m');
     m.appendChild(ce(d,'span','draft-chip','未保存'));
     m.appendChild(ce(d,'span',null,(n.author||'-')+'・'+fmt(n.time)));
-    if(n.frame!=null){const fc=ce(d,'span','frame-chip link','F'+n.frame);fc.title='フレーム'+n.frame;fc.onclick=()=>{video.pause();seekRTr(n.frame)};m.appendChild(fc)}
+    if(n.frame!=null){const fc=ce(d,'span','frame-chip link','F'+n.frame);fc.title='フレーム'+n.frame;fc.onclick=()=>seekNoteR(n);m.appendChild(fc)}
     if(n.drawing&&n.drawing.length)m.appendChild(ce(d,'span','frame-chip','✎ 描画'));
     const acts=ce(d,'span','note-acts');const del=ce(d,'button','na','✕');del.title='この送信を取り消す';del.onclick=()=>{
       /* 参照比較 (x!==n) だと再描画で n が stale になり削除が効かなくなるため、
@@ -21667,13 +21800,13 @@ function openReel(){
         /* 除外セットは noteBlock（送信済みブロック共通）と統一：将来メンションチップや編集 UI が
            内部に生えたときの誤シークを防ぐ */
         if(t&&t.closest&&(t.closest('button')||t.closest('a')||t.closest('textarea')||t.closest('input')||t.closest('select')||t.closest('.frame-chip')||t.closest('.note-shot')))return;
-        video.pause();seekRTr(n.frame);
+        seekNoteR(n);
       });
     }
     const m=ce(d,'div','m');
     m.appendChild(ce(d,'span','draft-chip','動画埋め込み'));
     m.appendChild(ce(d,'span',null,(n.author||'-')+'・'+fmt(n.time)));
-    if(n.frame!=null){const fc=ce(d,'span','frame-chip link','F'+n.frame);fc.title='フレーム'+n.frame;fc.onclick=()=>{video.pause();seekRTr(n.frame)};m.appendChild(fc)}
+    if(n.frame!=null){const fc=ce(d,'span','frame-chip link','F'+n.frame);fc.title='フレーム'+n.frame;fc.onclick=()=>seekNoteR(n);m.appendChild(fc)}
     if(n.drawing&&n.drawing.length)m.appendChild(ce(d,'span','frame-chip','✎ 描画'));
     const acts=ce(d,'span','note-acts');const del=ce(d,'button','na','✕');del.title='削除';
     del.onclick=async()=>{
@@ -21706,7 +21839,7 @@ function openReel(){
     const refresh=async()=>{await persist();reelNotes();drawAnno();drawFTL()};
     const shot={fileRef:dt.v.file,fps:dt.v.fps||24,isVideo:true};
     for(const n of shown){
-      const bl=noteBlock(dt.v,n,{refresh,onSeek:f=>{video.pause();seekRTr(f)},shot});
+      const bl=noteBlock(dt.v,n,{refresh,onSeek:(f,nn)=>seekNoteR(nn),shot,doc:d});
       /* noteBlock はメイン document の canvas.note-shot を作るが、iframe に adopt すると
          backing buffer への描画が反映されないケースがある（Chrome の adoption 挙動）。
          iframe-doc の canvas に差し替えて再度サムネ生成させる。 */
@@ -21936,13 +22069,13 @@ function openReel(){
   }
   /* ==== ゴースト / トレペ / ズーム・トラック（レビューページと同じ） ==== */
   ghostB.onclick=()=>{rGhost=!rGhost;ghostB.classList.toggle('on',rGhost);drawAnno()};
-  traceB.onclick=()=>{rTraceOp=(rTraceOp+25)%125;trace.style.opacity=rTraceOp/100;traceB.textContent='トレペ '+rTraceOp+'%'};
+  traceB.onclick=()=>{_traceHoldR=null;_setTraceR((rTraceOp+25)%125)};
   function applyRZoom(){ztrans.style.transform='translate('+RZ.x+'px,'+RZ.y+'px) scale('+RZ.s+')';flipEl.style.transform='rotate('+(RZ.rot||0)+'deg) scaleX('+RZ.flip+')';zoomLab.textContent=Math.round(RZ.s*100)+'%'+(Math.round(RZ.rot||0)?' '+Math.round(RZ.rot)+'°':'')+(RZ.flip<0?' ⇋':'')}
   function rZoomTo(ns,cx,cy){const st=stage.getBoundingClientRect();if(cx==null)cx=st.width/2;if(cy==null)cy=st.height/2;ns=Math.max(1,Math.min(8,ns));const k=ns/RZ.s;RZ.x=cx-k*(cx-RZ.x);RZ.y=cy-k*(cy-RZ.y);RZ.s=ns;if(RZ.s===1){RZ.x=0;RZ.y=0}applyRZoom()}
   /* ズーム/トラックのリセット（クリップ切替時） */
   function resetRZoom(){RZ.s=1;RZ.x=0;RZ.y=0;RZ.rot=0;RZ.flip=1;RZ.hand=false;RZ.panning=false;RZ.zooming=false;RZ.spinning=false;handB.classList.remove('on');if(flipB)flipB.classList.remove('on');stage.style.cursor='';applyRZoom()}
   /* 表示状態（ズーム＋トレペ＋ゴースト）のリセット（新規/リールを開く時） */
-  function resetView(){resetRZoom();rGhost=false;ghostB.classList.remove('on');rTraceOp=0;trace.style.opacity=0;traceB.textContent='トレペ 0%'}
+  function resetView(){resetRZoom();rGhost=false;ghostB.classList.remove('on');_traceHoldR=null;_setTraceR(0)}
   ziBtn.onclick=()=>rZoomTo(RZ.s*1.4);zoBtn.onclick=()=>rZoomTo(RZ.s/1.4);zrBtn.onclick=()=>rZoomTo(1);
   handB.onclick=()=>{RZ.hand=!RZ.hand;handB.classList.toggle('on',RZ.hand);if(RZ.hand)setRTool(null);stage.style.cursor=RZ.hand?'grab':''};
   flipB.onclick=()=>{RZ.flip=-RZ.flip;flipB.classList.toggle('on',RZ.flip<0);applyRZoom()}; /* 左右反転（鏡像）トグル */
@@ -22967,7 +23100,11 @@ function openReel(){
     if(carrier){
       if(txt){carrier.text=txt;const mns=extractMentions(txt,root,c._mentions||[]);if(mns&&mns.length)carrier.mentions=mns}
       /* v.042：REEL コメント欄で貼り付け／ファイル選択された画像を添付として保存 */
-      if(_att)carrier.attachImg=_att;
+      if(_att){
+        carrier.attachImg=_att;
+        /* 画像を添付しただけのコメントにもトレペの濃さを残す（コメントから飛んだときに再現するため。アノテ窓と同じ） */
+        const _tr=Math.max(0,Math.min(100,parseInt(rTraceOp)||0));if(_tr>0&&!carrier.trace)carrier.trace=_tr;
+      }
     }
     /* 旧仕様は「描画のみで送信＝noShot=true でコメント欄に出さない」だったが、ユーザーが
        スライダーを描画済フレームに合わせて送信ボタンを押した意図＝「サムネ付きで送信したい」
@@ -23193,7 +23330,7 @@ function openReel(){
     /* --- 描画・アノテに必須の軽い state のみ同期で更新（動画切替をブロックしない範囲） --- */
     if(c){try{reelHydratePending(c)}catch(_){}}
     RV.pending=(c&&(c.pending||(c.pending=[])))||[];
-    RV.stroke=null;RV.last=-1;RV.layerCount=1;
+    RV.stroke=null;RV.last=-1;RV.layerCount=1;_releaseTraceR();
     /* レイヤーの表示／非表示はクリップごとに覚える（以前は REEL 全体で共通だったため、あるクリップでレイヤーを削除して
        番号を詰めると、別のクリップで非表示にしていたレイヤーが 1 つずれていた）。リール保存（reels.json）には入らない */
     RV.layerVis=(c&&(c._layerVis||(c._layerVis=[true,true,true,true,true])))||[true,true,true,true,true];
@@ -23502,6 +23639,7 @@ function openReel(){
     else ph.style.left=(elp*reelUI.pxs)+'px';
     time.textContent=fmtSec(elp)+' / '+fmtSec(total());
     const f=dispF();
+    if(_traceHoldR&&(f<_traceHoldR.from||f>_traceHoldR.to))_releaseTraceR();
     if(f!==RV.last){
       RV.last=f;
       /* 動画ごとのフレーム＋全体フレームの両方を表示 */
