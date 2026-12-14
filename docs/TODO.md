@@ -725,18 +725,13 @@ LayCAT 本体 v.086〜v.089 と pmboard v.042〜v.045 で資料タブ（PureRef 
 - 暫定案：v:4 プロジェクトでのパスワード変更・解除を一時停止する。
 - 参照：全解析 storage#2（laycat_dev.html の openRename パスワード欄・persist 前の再読込・encryptShot/decryptShot）。
 
-### 1-2. NAS の保存で変更が消える 2 件（高・2026-12-14 に発見・beta v0.6.0 で再現）
-- **保存中の操作が残らない**：保存の読み書き中に次の操作をすると、その変更が「保存済み」と誤って記録され、同じショットを次に変えるまでファイルに残らない。
-- **旧形式（v<4）を移行せずに編集すると、ほかのショットの動画一覧・コメントが消える**：起動時の案内で「後で」→ 1 ショットだけ編集。直前の内容は `laycat.project.conflict-*.json` に残る。
-- どちらも R2 では v.2026.12.14.002 で対応済み。NAS は `_freezeOnSave()` を `return true` にすると有効になる（testenv で確認済み）。ユーザーの判断待ち。
-
 ### 2. 暗号化プロジェクトでも平文のまま残るファイル（中）
 - status/（ステータス・履歴・メール）、audit/（メール・スタックトレース）、reference/items（資料テキスト）、milestones.json は暗号化されない。
 - 参照：全解析 storage#15。
 
 ### 3. プロジェクト骨格（laycat.project.json）の楽観ロック（③と同根・中）
 - 骨格の保存は丸ごと上書きのため、他の人の保存で R2 のステータス（骨格に inline）、プロジェクト設定（stages/statuses/stageColors）、メンバー（root.members → R2 の _access.json）が古い値に戻ることがある。
-- **R2 は v.2026.12.14.002 で対応済み**（ステータスの別ファイル化・骨格の合流保存・`_access.json` の差分反映）。残りは NAS の骨格（プロジェクト設定・メンバー。ステータスは別ファイルなので対象外）。
+- **R2 は v.2026.12.14.002 で対応済み**（ステータスの別ファイル化・骨格の合流保存・`_access.json` の差分反映）。残りは NAS の骨格（プロジェクト設定・メンバー・追加したばかりのショットの登録。ステータスは別ファイルなので対象外）。R2 の `_mergeSkeletonForSave` を NAS でも使えば直せる見込み。
 - v.036 で削除記録（_tomb）の取り込みは対応済み。残りは `remote._rev > projRev` のときの骨格 3-way マージ（ルート設定・submitIds の和集合）と、R2 の status ファイル対応（③）。
 - 参照：全解析 storage#6、modal#2、ステータス不反映③。
 
@@ -750,7 +745,7 @@ LayCAT 本体 v.086〜v.089 と pmboard v.042〜v.045 で資料タブ（PureRef 
   - R2 トークンの送出先：ユーザー設定の r2Endpoint にそのまま Firebase の ID トークンを送っている（別の宛先に送られ得る）。pmboard の顧客 R2 対応も同じ論点（全解析 W#1・auth#4・pm#10）。
   - tenantId の自己書き換え：自分のユーザー文書の tenantId を書き換えて他テナントに入れる余地（W#2・auth#3）。
   - 招待（laynaAccess/invited）への自己登録（auth#2）、email_verified を見ていない（W#4）。
-  - purge・_access.json の書き換えを owner に限定していない（Worker 側。画面側は v.036 で owner 限定済み）（W#5・modal#1）。
+  - purge・_access.json の書き換えを owner に限定していない（Worker 側。画面側は v.036 で owner 限定済み）（W#5・modal#1）。 → **Worker v2.2.0 で対応済み（未デプロイ）**
   - memberships の pid 衝突（W#6）、顧客 Worker のブートストラップ（W#7）、監査ログの汚染（W#8・#9）、キャッシュ（W#10）、サイズ上限（W#11）、キー衝突（W#12）。
   - loggedUsers の偽装・読み取り範囲（W#13・auth#5）、CORS と専用ドメイン（W#14）、ライセンス枠（auth#14）。
 - 着手時：リポジトリ上で Worker／ルールの変更を用意 → テスト環境で確認 → デプロイはユーザーが行う。
