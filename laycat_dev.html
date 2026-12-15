@@ -5382,7 +5382,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.16.004';
+const APP_VERSION='2026.12.16.005';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -5568,7 +5568,7 @@ async function _loadProjectIntoDB(pid){
   for(const n of data.nodes)if(!DB.nodes.some(x=>x.id===n.id))DB.nodes.push(n);
   DB.submits=DB.submits||[];
   if(Array.isArray(data.submits))for(const s of data.submits)if(!DB.submits.some(x=>x.id===s.id))DB.submits.push(s);
-  if(!data.enc&&(!data.v||data.v<4)){try{_migrationNeeded.add(pid)}catch(_){}}
+  if(!data.enc&&!storage._enc.has(pid)&&(!data.v||data.v<4)){try{_migrationNeeded.add(pid)}catch(_){}} /* 暗号化プロジェクトは解錠したときに判定する */
   if(Array.isArray(rls))for(const r of rls)if(!DB.reels.some(x=>x.id===r.id))DB.reels.push(r);
   normalizeNodes();
   seedProjBaseline(pid);
@@ -5657,8 +5657,10 @@ async function boot(){
         if(data&&Array.isArray(data.nodes)){
           for(const n of data.nodes)if(!DB.nodes.some(x=>x.id===n.id))DB.nodes.push(n);
           if(Array.isArray(data.submits))for(const s of data.submits)if(!DB.submits.some(x=>x.id===s.id))DB.submits.push(s);
-          /* Phase 2 分割形式（v:4）でなければ移行対象マーク。暗号化スタブは data.enc===1 を持つのでスキップ。 */
-          if(!data.enc&&(!data.v||data.v<4))_migrationNeeded.add(e.id);
+          /* Phase 2 分割形式（v:4）でなければ移行対象マーク。暗号化プロジェクトは「名前だけの仮の形」（v:3）しか読めていないので、
+             ここでは判定しない（解錠したときに中身の v で判定する）。以前は data.enc で除くつもりが仮の形に印が無く、
+             新形式でも解錠するたびに「プロジェクト構造をアップデート」の案内が出ていた（2026-12-16 修正） */
+          if(!data.enc&&!storage._enc.has(e.id)&&(!data.v||data.v<4))_migrationNeeded.add(e.id);
         }
         if(!getNode(e.id)){
           /* 【接続が切れる不具合の修正】「無し」で返った（一時的な 403・通信エラー・フォルダ権限待ちなど）。
