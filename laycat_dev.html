@@ -2345,7 +2345,27 @@ const storage={
     /* endpoint の正規化：https:// が無ければ付ける（ユーザーが workers.dev のホスト名だけ貼っても動くように）。
        正規化しないと fetch(ep+path) が相対URLになり、現在ページのオリジン(github.io)に投げられて 405 になる。 */
     _norm(u){u=String(u||'').trim().replace(/\/$/,'');if(!u)return '';if(!/^https?:\/\//i.test(u))u='https://'+u;return u},
-    endpoint(){try{const u=this._norm(localStorage.getItem('laycat_r2_endpoint')||'');return u||this._default||null}catch(_){return this._default||null}},
+    /* 【ログイン用の鍵の送り先の制限・2026-12-16】Worker にはログイン用の鍵（Firebase の ID トークン）を付けて送る。
+       受け取った側はその鍵で 1 時間ほど本人になりすませるため、送ってよいのは次だけ：運営の Worker・運営が承認した顧客用 Worker
+       （_APPROVED。https のオリジンで書く）・手元の開発環境（127.0.0.1／localhost）。
+       会社ごとの保存先（tenants/<tid>.r2Endpoint）は、その会社の管理者が自由に書けるので、承認していない URL には送らない。
+       承認するときは _APPROVED に足して、LayCAT と PM Board の両方を更新する。 */
+    _APPROVED:[],
+    _approved(u){
+      try{
+        const x=new URL(u);
+        if(/^(127\.0\.0\.1|localhost)$/.test(x.hostname))return true;
+        if(x.protocol!=='https:')return false;
+        return [this._default,...this._APPROVED].some(a=>{try{return !!a&&new URL(a).origin===x.origin}catch(_){return false}});
+      }catch(_){return false}
+    },
+    _blockedShown:new Set(),
+    _blockedNotice(tid,url){
+      if(this._blockedShown.has(tid))return;this._blockedShown.add(tid);
+      try{toast('この会社の保存先（'+url+'）は運営の承認がまだのため、接続しません。運営にお問い合わせください',8000)}catch(_){}
+      try{console.warn('[laycat] 未承認の保存先には接続しません',{tid,url})}catch(_){}
+    },
+    endpoint(){try{const u=this._norm(localStorage.getItem('laycat_r2_endpoint')||'');return (u&&this._approved(u)?u:'')||this._default||null}catch(_){return this._default||null}},
     setEndpoint(url){try{const u=this._norm(url);if(u&&u!==this._default)localStorage.setItem('laycat_r2_endpoint',u);else localStorage.removeItem('laycat_r2_endpoint')}catch(_){}},
     async _token(){try{return (window.__laynaFB&&window.__laynaFB.getIdToken)?await window.__laynaFB.getIdToken():null}catch(_){return null}},
 
@@ -2399,7 +2419,8 @@ const storage={
         }
       }catch(_){}
       const normalized = custom ? this._norm(custom) : null;
-      const resolved = {
+      /* 承認していない保存先には鍵を送らない（運営の R2 にも切り替えない。その会社のデータは向こうにあるため） */
+      const resolved = (normalized && !this._approved(normalized)) ? {ep:null, mode:'blocked', url:normalized, at:Date.now()} : {
         ep: normalized || this.endpoint(),
         mode: normalized ? 'customer' : 'operator',
         at: Date.now(),
@@ -2414,7 +2435,8 @@ const storage={
       const pid = (opts&&opts.pid) || this._pidFromKey(key);
       const tid = this._resolveTid(pid, opts&&opts.tid);
       if(!tid) throw new Error('tid-unresolved pid='+pid);
-      const {ep, mode} = await this._endpointForTid(tid);
+      const {ep, mode, url:_bu} = await this._endpointForTid(tid);
+      if(mode === 'blocked'){this._blockedNotice(tid,_bu);throw new Error('endpoint-not-approved tid='+tid)}
       if(mode === 'customer'){
         if(op === 'object') return ep + '/api/r2/' + key;
         if(op === 'list')   return ep + '/api/r2/list/' + key;
@@ -5324,7 +5346,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.16.001';
+const APP_VERSION='2026.12.16.002';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -25991,7 +26013,7 @@ async function _tnRender(state){
       const ok = await window.__laynaFB.updateTenantR2Endpoint(tid, url, authUser.email);
       tnR2SaveBtn.disabled = false;
       if(!ok){ toast('保存に失敗しました（権限不足？）'); return; }
-      toast(url ? ('R2 エンドポイントを保存しました：'+url) : 'R2 エンドポイントを空にしました（運営 R2 に戻しました）');
+      toast(url ? ('R2 エンドポイントを保存しました：'+url+(storage._r2._approved(url)?'':'（運営の承認が済むまで、この保存先は使われません）')) : 'R2 エンドポイントを空にしました（運営 R2 に戻しました）',url&&!storage._r2._approved(url)?8000:undefined);
       /* クライアント側キャッシュを無効化 */
       try{ if(storage._r2._endpointCache) storage._r2._endpointCache.delete(tid); }catch(_){}
     };
