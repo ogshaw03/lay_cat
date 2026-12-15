@@ -73,7 +73,7 @@ binding = "R2"                       # Worker から env.R2 でアクセス
 bucket_name = "laycat-projects"
 
 [vars]
-FIREBASE_PROJECT_ID = "layna-app"    # Firestore と同じ projectId
+FIREBASE_PROJECT_ID = "laycat-54ee4"    # Firestore と同じ projectId（LayCAT 本体の firebaseConfig.projectId）
 ALLOW_ORIGIN = "https://ogshaw03.github.io"
 # 開発時は "*" ではなく "https://ogshaw03.github.io,http://localhost:8080" のようにカンマ区切りで指定
 ```
