@@ -49,6 +49,15 @@
  *   - 動画・画像は、ブラウザが一度取ったものを使い回せるようにする（cache-control。ファイル名は毎回新しいので中身は変わらない）。
  *   いずれも旧クライアントの動作は変わらない（ヘッダー・クエリを付けたときだけ働く）。
  *
+ * === v2.3.0 変更点（2026-12-16・徹底解析の指摘） ===
+ *   - 「無いときだけ作る」保存（If-None-Match: *）：ステータスの最初の 1 件などを 2 人がほぼ同時に作ったとき、後の人に 412 を返す。
+ *     対応していることは、すべての応答の x-laycat-cap ヘッダーで知らせる（古い Worker ではクライアントは使わない）。
+ *   - 名簿（_access.json）が壊れている・読めないときは「名簿が無い」と扱わない（503）。新規作成扱い（ブートストラップ）は本当に無いときだけ。
+ *     オーナーの書かれていない名簿を、メンバーが自分をオーナーにして書き換えることはできない（運営だけ）。
+ *   - トークンに有効期限（exp）が無ければ断る。知らない鍵 ID（kid）は 1 回だけ鍵を取り直す（Google の鍵の入れ替え直後の 401 を防ぐ）。
+ *   - Firestore の文書パスは要素ごとに URL エンコードする（メールに ? や % があっても別の文書を指さない）。
+ *   - GET の 404（メモが無い等）は監査ログに書かない（Firestore の書き込みを減らす）。
+ *
  * tid の形式検証：
  *   - 'operator'（固定）
  *   - 'personal__<emailKey>'（emailKey は laycatUsers と同じ正規化）
@@ -146,14 +155,12 @@ async function loadProjectAccess(env, tid, pid) {
     throw new Error('access-read-failed');
   }
   if (txt === null) { _aclCache.set(ck, { at: Date.now(), access: null }); return null; }
-  try {
-    const parsed = JSON.parse(txt);
-    _aclCache.set(ck, { at: Date.now(), access: parsed });
-    return parsed;
-  } catch (_) {
-    _aclCache.set(ck, { at: Date.now(), access: null });
-    return null;
-  }
+  // 壊れた名簿は「無い」と扱わない（無いと扱うと、新規作成として他人がオーナーになれる）
+  let parsed = null;
+  try { parsed = JSON.parse(txt); } catch (_) { parsed = null; }
+  if (!parsed || typeof parsed !== 'object') throw new Error('access-corrupt');
+  _aclCache.set(ck, { at: Date.now(), access: parsed });
+  return parsed;
 }
 function invalidateProjectAccess(tid, pid) { _aclCache.delete(aclKey(tid, pid)); }
 
@@ -327,14 +334,15 @@ async function verifyIdToken(token, projectId) {
   const sig = b64urlDecode(parts[2]);
 
   const now = Math.floor(Date.now() / 1000);
-  if (payload.exp && payload.exp < now) throw new Error('token expired');
+  if (!payload.exp || payload.exp < now) throw new Error('token expired');
   if (payload.iat && payload.iat > now + 300) throw new Error('token iat in future');
   if (payload.aud !== projectId) throw new Error('aud mismatch');
   if (payload.iss !== `https://securetoken.google.com/${projectId}`) throw new Error('iss mismatch');
   if (!payload.sub) throw new Error('no sub');
 
-  const jwks = await getFirebaseJWKS();
-  const jwk = jwks.find(k => k.kid === header.kid);
+  let jwks = await getFirebaseJWKS();
+  let jwk = jwks.find(k => k.kid === header.kid);
+  if (!jwk && (Date.now() - _jwksCache.at) > 60 * 1000) { _jwksCache.at = 0; jwks = await getFirebaseJWKS(); jwk = jwks.find(k => k.kid === header.kid); } // 鍵の入れ替え直後
   if (!jwk) throw new Error('kid not found');
   const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
   const signedBytes = new TextEncoder().encode(parts[0] + '.' + parts[1]);
@@ -376,9 +384,11 @@ async function getSaAccessToken(env) {
   return j.access_token;
 }
 
+// Firestore の文書パスを要素ごとに URL エンコードする（メールから作ったキーに ? や % が含まれても、別の文書やクエリにならないように）
+function fsPath(p) { return String(p || '').split('/').map(encodeURIComponent).join('/'); }
 async function firestoreGetDoc(env, path) {
   const token = await getSaAccessToken(env);
-  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${path}`;
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${fsPath(path)}`;
   const r = await fetch(url, { headers: { authorization: 'Bearer ' + token } });
   if (r.status === 404) return null;
   if (!r.ok) throw new Error('firestore get failed: ' + r.status);
@@ -400,7 +410,7 @@ function _jsToFields(data) {
 }
 async function firestoreCreateDoc(env, collection, data) {
   const token = await getSaAccessToken(env);
-  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${collection}`;
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${fsPath(collection)}`;
   const r = await fetch(url, {
     method: 'POST',
     headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
@@ -411,7 +421,7 @@ async function firestoreCreateDoc(env, collection, data) {
 }
 async function firestoreSetDoc(env, docPath, data) {
   const token = await getSaAccessToken(env);
-  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${docPath}`;
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${fsPath(docPath)}`;
   const r = await fetch(url, {
     method: 'PATCH',
     headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
@@ -422,14 +432,14 @@ async function firestoreSetDoc(env, docPath, data) {
 }
 async function firestoreDeleteDoc(env, docPath) {
   const token = await getSaAccessToken(env);
-  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${docPath}`;
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${fsPath(docPath)}`;
   const r = await fetch(url, { method: 'DELETE', headers: { authorization: 'Bearer ' + token } });
   if (!r.ok && r.status !== 404) throw new Error('firestore delete failed: ' + r.status);
   return r.ok;
 }
 async function firestoreListIds(env, collectionPath) {
   const token = await getSaAccessToken(env);
-  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${collectionPath}?pageSize=1000`;
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${fsPath(collectionPath)}?pageSize=1000`;
   const r = await fetch(url, { headers: { authorization: 'Bearer ' + token } });
   if (r.status === 404) return [];
   if (!r.ok) throw new Error('firestore list failed: ' + r.status);
@@ -640,8 +650,9 @@ function corsHeaders(env, req) {
   return {
     'access-control-allow-origin': allow,
     'access-control-allow-methods': 'GET,PUT,DELETE,POST,OPTIONS',
-    'access-control-allow-headers': 'authorization,content-type,x-laycat-content-type,if-match',
-    'access-control-expose-headers': 'etag',
+    'access-control-allow-headers': 'authorization,content-type,x-laycat-content-type,if-match,if-none-match',
+    'access-control-expose-headers': 'etag,x-laycat-cap',
+    'x-laycat-cap': 'inm', // この Worker が対応している機能（inm＝If-None-Match: *）
     'access-control-max-age': '86400',
     'vary': 'Origin',
   };
@@ -726,7 +737,8 @@ export default {
         /* 分割アップロードの 1 つ 1 つは記録しない（開始と完了だけ残す。1 本の動画で数十件になるため） */
         const pp = parseTenantPath(path);
         const isOkPart = method === 'PUT' && status < 400 && url.searchParams.get('mpu') === 'part' && !!pp && pp.kind === 'object';
-        const shouldLog = !isOkPart && (method === 'PUT' || method === 'DELETE' || method === 'POST' || status >= 400);
+        /* GET の 404（メモ・マイルストーンが無い等）は記録しない。読むたびに Firestore への書き込みが増えるため */
+        const shouldLog = !isOkPart && !(method === 'GET' && status === 404) && (method === 'PUT' || method === 'DELETE' || method === 'POST' || status >= 400);
         if (shouldLog && ctx && typeof ctx.waitUntil === 'function') {
           const parsed = parseTenantPath(path);
           const tid = parsed ? parsed.tid : '-';
@@ -990,18 +1002,22 @@ export default {
           const nextOwner = String((next && next.owner) || '').toLowerCase();
           if (!nextOwner) return respond(json(env, req, { error: 'invalid-access-json' }, 400), 'key=' + key);
           // まだ名簿が無いプロジェクトは、自分をオーナーにして作る場合だけ。ある場合はオーナーと運営だけ
-          const hasOwner = !!(aclResult.access && aclResult.access.owner);
+          // （名簿はあるのにオーナーが書かれていない場合も、運営だけが直せる）
+          const exists = !!aclResult.access;
           const me = String(payload.email || '').toLowerCase();
-          if (!((!hasOwner && nextOwner === me) || await canManageProject(env, aclResult, payload.email))) {
+          if (!((!exists && nextOwner === me) || await canManageProject(env, aclResult, payload.email))) {
             return respond(json(env, req, { error: 'owner-only' }, 403), 'key=' + key + ' access_denied');
           }
         }
-        // 条件付き PUT：If-Match が付いていれば、その ETag のまま変わっていないときだけ書く
+        // 条件付き PUT：If-Match が付いていれば、その ETag のまま変わっていないときだけ書く。
+        // If-None-Match: * なら、まだ無いときだけ作る（2 人がほぼ同時に最初の 1 件を作ったとき、後の人に 412）
         const ifMatch = normalizeEtag(req.headers.get('if-match'));
+        const ifNoneStar = String(req.headers.get('if-none-match') || '').trim() === '*';
         const putOpts = { httpMetadata: { contentType } };
         if (ifMatch) putOpts.onlyIf = { etagMatches: ifMatch };
+        else if (ifNoneStar) putOpts.onlyIf = new Headers({ 'if-none-match': '*' });
         const putRes = await env.R2.put(key, isAccessJson ? bodyText : req.body, putOpts);
-        if (ifMatch && !putRes) {
+        if ((ifMatch || ifNoneStar) && !putRes) {
           return respond(json(env, req, { error: 'precondition-failed' }, 412), 'key=' + key + ' if_match_failed');
         }
         if (isAccessJson) {

@@ -46,6 +46,8 @@
  *   - 分割アップロード（?mpu=create|part|complete|abort）：1 リクエスト 100MB を超える動画用。
  *   - list の続き取得（cursor）、purge は 1,000 件ずつまとめて削除し名簿を最後に消す、動画・画像の cache-control。
  *   いずれも古い LayCAT の動作は変わらない（ヘッダー・クエリを付けたときだけ働く）。
+ *   同日（徹底解析の指摘）：「無いときだけ作る」保存（If-None-Match: *・x-laycat-cap で対応を知らせる）、壊れた名簿は 503、
+ *   オーナーの無い名簿は新規作成扱いにしない、有効期限の無いトークンを断る、知らない鍵 ID は 1 回だけ鍵を取り直す。
  *
  * 【バインディング／環境変数】
  *   [[r2_buckets]] binding = "R2"（顧客の R2 バケット）
@@ -110,14 +112,12 @@ async function loadProjectAccess(env, pid) {
     throw new Error('access-read-failed');
   }
   if (txt === null) { _aclCache.set(pid, { at: Date.now(), access: null }); return null; }
-  try {
-    const parsed = JSON.parse(txt);
-    _aclCache.set(pid, { at: Date.now(), access: parsed });
-    return parsed;
-  } catch (_) {
-    _aclCache.set(pid, { at: Date.now(), access: null });
-    return null;
-  }
+  // 壊れた名簿は「無い」と扱わない（無いと扱うと、誰でも新規作成としてオーナーになれる）
+  let parsed = null;
+  try { parsed = JSON.parse(txt); } catch (_) { parsed = null; }
+  if (!parsed || typeof parsed !== 'object') throw new Error('access-corrupt');
+  _aclCache.set(pid, { at: Date.now(), access: parsed });
+  return parsed;
 }
 function invalidateProjectAccess(pid) { _aclCache.delete(pid); }
 // オーナーだけの操作（全削除・名簿の変更）を許すか
@@ -187,14 +187,15 @@ async function verifyIdToken(token, projectId) {
   const sig = b64urlDecode(parts[2]);
 
   const now = Math.floor(Date.now() / 1000);
-  if (payload.exp && payload.exp < now) throw new Error('token expired');
+  if (!payload.exp || payload.exp < now) throw new Error('token expired');
   if (payload.iat && payload.iat > now + 300) throw new Error('token iat in future');
   if (payload.aud !== projectId) throw new Error('aud mismatch');
   if (payload.iss !== `https://securetoken.google.com/${projectId}`) throw new Error('iss mismatch');
   if (!payload.sub) throw new Error('no sub');
 
-  const jwks = await getFirebaseJWKS();
-  const jwk = jwks.find(k => k.kid === header.kid);
+  let jwks = await getFirebaseJWKS();
+  let jwk = jwks.find(k => k.kid === header.kid);
+  if (!jwk && (Date.now() - _jwksCache.at) > 60 * 1000) { _jwksCache.at = 0; jwks = await getFirebaseJWKS(); jwk = jwks.find(k => k.kid === header.kid); } // 鍵の入れ替え直後
   if (!jwk) throw new Error('kid not found');
   const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
   const signedBytes = new TextEncoder().encode(parts[0] + '.' + parts[1]);
@@ -211,8 +212,9 @@ function corsHeaders(env, req) {
   return {
     'access-control-allow-origin': allow,
     'access-control-allow-methods': 'GET,PUT,DELETE,POST,OPTIONS',
-    'access-control-allow-headers': 'authorization,content-type,x-laycat-content-type,if-match',
-    'access-control-expose-headers': 'etag',
+    'access-control-allow-headers': 'authorization,content-type,x-laycat-content-type,if-match,if-none-match',
+    'access-control-expose-headers': 'etag,x-laycat-cap',
+    'x-laycat-cap': 'inm',
     'access-control-max-age': '86400',
     'vary': 'Origin',
   };
@@ -450,18 +452,21 @@ export default {
           const nextOwner = String((next && next.owner) || '').toLowerCase();
           if (!nextOwner) return respond(json(env, req, { error: 'invalid-access-json' }, 400), 'key=' + key);
           // まだ名簿が無いプロジェクトは、自分をオーナーにして作る場合だけ。ある場合はオーナーだけ
-          const hasOwner = !!(aclResult.access && aclResult.access.owner);
+          const exists = !!aclResult.access; // 名簿はあるのにオーナーが無い場合も、新規作成扱いにはしない
           const me = String(payload.email || '').toLowerCase();
-          if (!((!hasOwner && nextOwner === me) || isProjectOwner(aclResult, payload.email))) {
+          if (!((!exists && nextOwner === me) || isProjectOwner(aclResult, payload.email))) {
             return respond(json(env, req, { error: 'owner-only' }, 403), 'key=' + key + ' access_denied');
           }
         }
         // 条件付き PUT：If-Match が付いていれば、その ETag のまま変わっていないときだけ書く
+        // If-None-Match: * なら、まだ無いときだけ作る
         const ifMatch = normalizeEtag(req.headers.get('if-match'));
+        const ifNoneStar = String(req.headers.get('if-none-match') || '').trim() === '*';
         const putOpts = { httpMetadata: { contentType } };
         if (ifMatch) putOpts.onlyIf = { etagMatches: ifMatch };
+        else if (ifNoneStar) putOpts.onlyIf = new Headers({ 'if-none-match': '*' });
         const putRes = await env.R2.put(key, isAccessJson ? bodyText : req.body, putOpts);
-        if (ifMatch && !putRes) {
+        if ((ifMatch || ifNoneStar) && !putRes) {
           return respond(json(env, req, { error: 'precondition-failed' }, 412), 'key=' + key + ' if_match_failed');
         }
         if (isAccessJson) invalidateProjectAccess(pid);
