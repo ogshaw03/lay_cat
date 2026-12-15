@@ -2354,10 +2354,17 @@ const storage={
     _approved(u){
       try{
         const x=new URL(u);
-        if(/^(127\.0\.0\.1|localhost)$/.test(x.hostname))return true;
+        /* 手元の開発環境（127.0.0.1／localhost）は、このページ自体を手元で開いているときだけ（本番のページから利用者の PC へ鍵を送らない） */
+        if(/^(127\.0\.0\.1|localhost)$/.test(x.hostname))return /^(127\.0\.0\.1|localhost)$/.test(location.hostname);
         if(x.protocol!=='https:')return false;
         return [this._default,...this._APPROVED].some(a=>{try{return !!a&&new URL(a).origin===x.origin}catch(_){return false}});
       }catch(_){return false}
+    },
+    _keyOk(key){
+      const k=String(key||'');
+      /* 各要素に / \ ? # % と制御文字を含まない。. と .. は不可（それ以外の文字、空白や日本語の名前はそのまま使える） */
+      if(!/^projects\/[A-Za-z0-9_-]+\/(?:[^/\\?#%\x00-\x1f]+\/)*(?:[^/\\?#%\x00-\x1f]+)?$/.test(k))return false;
+      return !k.split('/').some(x=>x==='.'||x==='..');
     },
     _blockedShown:new Set(),
     _blockedNotice(tid,url){
@@ -2415,9 +2422,12 @@ const storage={
       let custom = null;
       try{
         if(window.__laynaFB && typeof window.__laynaFB.getTenantR2Endpoint === 'function'){
-          custom = await window.__laynaFB.getTenantR2Endpoint(tid).catch(()=>null);
+          custom = await window.__laynaFB.getTenantR2Endpoint(tid).catch(()=>undefined);
         }
-      }catch(_){}
+      }catch(_){custom=undefined}
+      /* 読めなかった（undefined）ときは、運営の R2 に切り替えず失敗にする（覚えない）。以前は「未設定」と同じ扱いで、
+         その会社のデータを運営の R2 に書くことがあった */
+      if(custom===undefined)return {ep:null, mode:'error', at:0};
       const normalized = custom ? this._norm(custom) : null;
       /* 承認していない保存先には鍵を送らない（運営の R2 にも切り替えない。その会社のデータは向こうにあるため） */
       const resolved = (normalized && !this._approved(normalized)) ? {ep:null, mode:'blocked', url:normalized, at:Date.now()} : {
@@ -2435,7 +2445,12 @@ const storage={
       const pid = (opts&&opts.pid) || this._pidFromKey(key);
       const tid = this._resolveTid(pid, opts&&opts.tid);
       if(!tid) throw new Error('tid-unresolved pid='+pid);
+      /* キー（projects/<pid>/<path>）と tid を検証する。ID・資料の名前・動画の参照は共有データから来るので、../ や ? を混ぜて
+         別のファイル（名簿・全削除の URL・別プロジェクト）を指せないようにする（以前は細工したデータで、オーナーのブラウザに
+         名簿の書き換えや別プロジェクトの全削除をさせられた） */
+      if(!/^[A-Za-z0-9_-]+$/.test(String(tid))||!this._keyOk(key))throw new Error('invalid-key');
       const {ep, mode, url:_bu} = await this._endpointForTid(tid);
+      if(mode === 'error')throw new Error('endpoint-unavailable tid='+tid);
       if(mode === 'blocked'){this._blockedNotice(tid,_bu);throw new Error('endpoint-not-approved tid='+tid)}
       if(mode === 'customer'){
         if(op === 'object') return ep + '/api/r2/' + key;
@@ -2548,7 +2563,7 @@ const storage={
       try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('GET',url);if(!r.ok)return null;return await r.blob()}catch(_){return null}
     },
     async getJson(key,opts){
-      try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('GET',url);if(!r.ok)return null;return await r.json()}catch(_){return null}
+      try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('GET',url);if(!r.ok)return null;return _safeParse(await r.text())}catch(_){return null}
     },
     async putJson(key,obj,opts){return this.put(key,JSON.stringify(obj,null,2),'application/json',opts)},
     /* 中身を文字列のまま返す版：{ok, missing, text} */
@@ -2564,7 +2579,7 @@ const storage={
       try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('GET',url);
         if(r.status===404)return {ok:true,missing:true,data:null};
         if(!r.ok)return {ok:false,status:r.status};
-        return {ok:true,missing:false,data:await r.json(),etag:r.headers.get('etag')||null};
+        return {ok:true,missing:false,data:_safeParse(await r.text()),etag:r.headers.get('etag')||null};
       }catch(e){return {ok:false,error:String(e&&e.message||e)}}
     },
     async listByPrefix(prefix,opts){
@@ -2765,10 +2780,10 @@ const storage={
   },
   _projFileName:'laycat.project.json',
   _projFileNameOld:'layna.project.json', /* 旧名（読込は後方互換、保存時に新名へ自動移行） */
-  async _readProjFile(ph){this._lastReadErrors=[];this._lastReadWarns=[];for(const fn of [this._projFileName,this._projFileNameOld]){try{const fh=await ph.getFileHandle(fn);const txt=await (await fh.getFile()).text();try{return JSON.parse(txt)}catch(pe){const rec=this._tryRecoverJSON(txt);if(rec){this._lastReadWarns.push(fn+': JSON末尾に余計な内容があったため先頭の完全なオブジェクトのみで復旧しました（保存で末尾は掃除されます）');return rec}this._lastReadErrors.push(fn+': JSON形式エラー ('+((pe&&pe.message)||'').slice(0,120)+')')}}catch(e){if(e&&e.name&&e.name!=='NotFoundError')this._lastReadErrors.push(fn+': '+e.name+' '+((e&&e.message)||'').slice(0,120))}}return null;},
+  async _readProjFile(ph){this._lastReadErrors=[];this._lastReadWarns=[];for(const fn of [this._projFileName,this._projFileNameOld]){try{const fh=await ph.getFileHandle(fn);const txt=await (await fh.getFile()).text();try{return _safeParse(txt)}catch(pe){const rec=this._tryRecoverJSON(txt);if(rec){this._lastReadWarns.push(fn+': JSON末尾に余計な内容があったため先頭の完全なオブジェクトのみで復旧しました（保存で末尾は掃除されます）');return rec}this._lastReadErrors.push(fn+': JSON形式エラー ('+((pe&&pe.message)||'').slice(0,120)+')')}}catch(e){if(e&&e.name&&e.name!=='NotFoundError')this._lastReadErrors.push(fn+': '+e.name+' '+((e&&e.message)||'').slice(0,120))}}return null;},
   /* 壊れたJSON（例：同時保存で {...}{...} と2回書かれてしまった）を、括弧バランスを追いながら
      先頭の完全なオブジェクト/配列だけを取り出して復旧する。文字列内の "/" や引用符も考慮。 */
-  _tryRecoverJSON(s){let depth=0,inStr=false,esc=false,start=-1;for(let i=0;i<s.length;i++){const c=s[i];if(inStr){if(esc){esc=false;continue}if(c==='\\'){esc=true;continue}if(c==='"'){inStr=false}continue}if(c==='"'){inStr=true;continue}if(c==='{'||c==='['){if(depth===0)start=i;depth++;continue}if(c==='}'||c===']'){depth--;if(depth===0&&start>=0){try{return JSON.parse(s.slice(start,i+1))}catch(_){}}}}return null;},
+  _tryRecoverJSON(s){let depth=0,inStr=false,esc=false,start=-1;for(let i=0;i<s.length;i++){const c=s[i];if(inStr){if(esc){esc=false;continue}if(c==='\\'){esc=true;continue}if(c==='"'){inStr=false}continue}if(c==='"'){inStr=true;continue}if(c==='{'||c==='['){if(depth===0)start=i;depth++;continue}if(c==='}'||c===']'){depth--;if(depth===0&&start>=0){try{return _safeParse(s.slice(start,i+1))}catch(_){}}}}return null;},
   _enc:new Map(), /* 暗号化プロジェクトの封筒（未解錠時、解錠で復号するため保持） */
   /* 暗号化封筒ならスタブ（名前だけの空プロジェクト）を返す。中身は解錠時に展開する */
   _encStub(p){return {v:3,id:p.id,name:p.name,nodes:[{id:p.id,parentId:null,name:p.name||'(保護されたプロジェクト)',type:'section',enc:1,passSalt:p.salt,createdAt:p.createdAt||nowIso(),versions:[]}],submits:[]}},
@@ -2905,6 +2920,7 @@ const storage={
       else parsed=this._ls('layna_proj_'+id);
     }
     if(!parsed)return null;
+    _checkPwState(id,parsed);
     const skelOnly=!!(opts&&opts.skeletonOnly);
     /* 【v073 修正】opts.recordShotRev=true のとき _hydrateShots に recordRev:true を渡し、
        _revBucket(pid).shots を remote の shot._rev で上書きする。
@@ -2916,7 +2932,7 @@ const storage={
     const _withRevs=o=>{if(_revSink){try{Object.defineProperty(o,'_shotRevs',{value:_revSink,enumerable:false,configurable:true,writable:true})}catch(_){}}return o};
     /* opts.skipStatuses：status/*.json の上書きを呼び出し側（refreshFromFolders）で行う */
     const skipSt=!!(opts&&opts.skipStatuses);
-    if(parsed.enc){const key=projKeyFor(id,parsed);if(!key)return null;try{const iv=_unhex(parsed.iv);const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv},key,_unb64(parsed.ct));const decrypted=JSON.parse(new TextDecoder().decode(buf));if(!skelOnly){await this._hydrateShots(id,decrypted,{recordRev:false,revSink:_revSink});await this._hydrateSubmits(id,decrypted,{recordRev:false});if(!skipSt)await this._hydrateStatuses(id,decrypted);}return _withRevs(decrypted)}catch(e){return null}}
+    if(parsed.enc){const key=projKeyFor(id,parsed);if(!key)return null;try{const iv=_unhex(parsed.iv);const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv},key,_unb64(parsed.ct));const decrypted=_safeParse(new TextDecoder().decode(buf));if(!skelOnly){await this._hydrateShots(id,decrypted,{recordRev:false,revSink:_revSink});await this._hydrateSubmits(id,decrypted,{recordRev:false});if(!skipSt)await this._hydrateStatuses(id,decrypted);}return _withRevs(decrypted)}catch(e){return null}}
     if(!skelOnly){
       /* 読んだ骨格ファイルそのもの（展開前）を控える：取り込みの「骨格が前回と同じか」の比較用（列挙されない属性） */
       try{Object.defineProperty(parsed,'_skelJ',{value:JSON.stringify(parsed),enumerable:false,configurable:true,writable:true})}catch(_){}
@@ -2991,11 +3007,12 @@ const storage={
   async _readSkeletonR2(id){
     const g=await this._r2.getJsonEx('projects/'+id+'/'+this._projFileName,{pid:id});
     if(!g.ok||g.missing||!g.data)return {ok:g.ok,missing:!!g.missing,data:null,etag:null};
+    _checkPwState(id,g.data);if(_pwChanged.has(id))return {ok:false};
     if(!g.data.enc)return {ok:true,missing:false,data:g.data,etag:g.etag||null};
     const key=projKeyFor(id,g.data);if(!key)return {ok:false};
     try{
       const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv:_unhex(g.data.iv)},key,_unb64(g.data.ct));
-      const d=JSON.parse(new TextDecoder().decode(buf));
+      const d=_safeParse(new TextDecoder().decode(buf));
       if(g.data._rev!=null)d._rev=g.data._rev;
       return {ok:true,missing:false,data:d,etag:g.etag||null};
     }catch(_){return {ok:false}}
@@ -3005,18 +3022,19 @@ const storage={
     const ph=await this.projRoot(id);if(!ph)return {ok:true,missing:true,data:null,noFolder:true};
     const d=await this._readProjFile(ph);
     if(!d)return (this._lastReadErrors||[]).length?{ok:false}:{ok:true,missing:true,data:null};
+    _checkPwState(id,d);if(_pwChanged.has(id))return {ok:false};
     if(!d.enc)return {ok:true,missing:false,data:d};
     const key=projKeyFor(id,d);if(!key)return {ok:false};
     try{
       const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv:_unhex(d.iv)},key,_unb64(d.ct));
-      const x=JSON.parse(new TextDecoder().decode(buf));
+      const x=_safeParse(new TextDecoder().decode(buf));
       if(d._rev!=null)x._rev=d._rev;
       return {ok:true,missing:false,data:x};
     }catch(_){return {ok:false}}
   },
   /* opts.etag（R2 のみ）：読んだときから変わっていなければ書く。変わっていたら 'conflict' を返す */
   async saveProject(id,data,opts){
-    if(_rekeyBusy.has(id))return false; /* パスワードの作り直し中（rekeyProject） */
+    if(_rekeyBusy.has(id)||_pwChanged.has(id))return false; /* パスワードの作り直し中／他の人が変えた */ /* パスワードの作り直し中（rekeyProject） */
     /* 暗号化プロジェクトは封筒に変換してから書き込む（鍵が無ければ保存しない＝上書き防止） */
     let out=data;const rev=(data&&data._rev)|0;
     if(projectIsEncrypted(id)){out=await encryptProjectData(id,data);if(!out)return false;if(rev)out._rev=rev; /* 楽観ロック用に封筒外に露出 */ }
@@ -3053,14 +3071,14 @@ const storage={
     }
     const ph=await this.projRoot(id);
     let parsed=null;
-    if(ph){try{const dir=await ph.getDirectoryHandle('reels');const fh=await dir.getFileHandle('reels.json');parsed=JSON.parse(await (await fh.getFile()).text())}catch(e){}}
+    if(ph){try{const dir=await ph.getDirectoryHandle('reels');const fh=await dir.getFileHandle('reels.json');parsed=_safeParse(await (await fh.getFile()).text())}catch(e){}}
     if(!parsed)parsed=this._ls('layna_reels_'+id)||null;
     if(!parsed)return null;
     if(parsed.enc)return await decryptReels(id,parsed); /* 暗号化：鍵が無ければ null（解錠後に再読込） */
     return parsed;
   },
   async saveReels(id,reels){
-    if(_rekeyBusy.has(id))return false;
+    if(_rekeyBusy.has(id)||_pwChanged.has(id))return false; /* パスワードの作り直し中／他の人が変えた */
     /* 暗号化プロジェクトはリールも暗号化（鍵が無ければ保存しない＝上書き防止） */
     let out=reels;
     if(projectIsEncrypted(id)){out=await encryptReels(id,reels);if(!out)return false}
@@ -3115,7 +3133,7 @@ const storage={
         for await(const name of itemsDir.keys()){if(name.endsWith('.json'))names.push(name)}
       }
       const files=await Promise.all(names.map(async name=>{
-        try{const fh=await itemsDir.getFileHandle(name);return JSON.parse(await (await fh.getFile()).text());}
+        try{const fh=await itemsDir.getFileHandle(name);return _safeParse(await (await fh.getFile()).text());}
         catch(_){return null}
       }));
       for(const r of files){if(r&&r.id)items.push(r)}
@@ -3164,7 +3182,7 @@ const storage={
       return g.data||null;
     }
     const ph=await this.projRoot(id);
-    if(ph){try{const fh=await ph.getFileHandle('milestones.json');return JSON.parse(await (await fh.getFile()).text())}catch(_){}}
+    if(ph){try{const fh=await ph.getFileHandle('milestones.json');return _safeParse(await (await fh.getFile()).text())}catch(_){}}
     return this._ls('layna_milestones_'+id)||null;
   },
   async saveMilestones(id,data){
@@ -3219,7 +3237,7 @@ const storage={
     }
     if(!String(txt||'').trim()){mark(false);return null} /* 空ファイル（作成直後に中断など）は「無い」扱い */
     let parsed=null;
-    try{parsed=JSON.parse(txt)}catch(_){
+    try{parsed=_safeParse(txt)}catch(_){
       /* project.json と同じく、末尾に余計な内容がある壊れ方なら先頭の完全なオブジェクトで復旧 */
       parsed=this._tryRecoverJSON(txt);
       if(parsed){try{console.warn('[laycat] '+dirName+'/'+id+'.json: JSON を自動修復して読み込みました')}catch(_){}}
@@ -3254,7 +3272,7 @@ const storage={
         txt=g.text;
       }
       try{
-        let j=JSON.parse(txt);
+        let j=_safeParse(txt);
         if(!hit||hit.sig!==sig)cache.set(id,{sig,txt});
         if(j&&j.enc){const rev=j._rev;j=await decryptFn(pid,j);if(j&&rev!=null)j._rev=rev}
         this._markRead(pid,kind,id,!j);
@@ -3269,7 +3287,7 @@ const storage={
   },
   /* opts.etag（R2 のみ）：読んだときから変わっていなければ書く。変わっていたら 'conflict' を返す（saveShot も同じ） */
   async saveSubmit(pid,sid,data,opts){
-    if(_rekeyBusy.has(pid))return false;
+    if(_rekeyBusy.has(pid)||_pwChanged.has(pid))return false; /* パスワードの作り直し中／他の人が変えた */
     /* 暗号化プロジェクトのサブミットも暗号化。_rev は封筒の外に露出（楽観ロックのため） */
     let out=data;const rev=(data&&data._rev)|0;
     if(projectIsEncrypted(pid)){out=await encryptSubmit(pid,data);if(!out)return false;if(rev)out._rev=rev}
@@ -3305,7 +3323,7 @@ const storage={
     return await this._loadSplitFile(pid,'shots',sid,'shot',decryptShot);
   },
   async saveShot(pid,sid,data,opts){
-    if(_rekeyBusy.has(pid))return false;
+    if(_rekeyBusy.has(pid)||_pwChanged.has(pid))return false; /* パスワードの作り直し中／他の人が変えた */
     let out=data;const rev=(data&&data._rev)|0;
     if(projectIsEncrypted(pid)){out=await encryptShot(pid,data);if(!out)return false;if(rev)out._rev=rev}
     if(this._backend(pid)==='r2'){
@@ -3348,7 +3366,7 @@ const storage={
     return await this._loadSplitFile(pid,'status',sid,'status',null);
   },
   async saveStatus(pid,sid,data,opts){
-    if(_rekeyBusy.has(pid))return false;
+    if(_rekeyBusy.has(pid)||_pwChanged.has(pid))return false; /* パスワードの作り直し中／他の人が変えた */
     if(this._backend(pid)==='r2'){
       if(!this._r2.endpoint())return false;
       let out=data;
@@ -3444,7 +3462,7 @@ const storage={
             txt=await file.text();
             if(now-file.lastModified>10000)cache.set(name,{sig,txt});else cache.delete(name);
           }
-          const j=JSON.parse(txt);
+          const j=_safeParse(txt);
           if(!j||j.shotId!==name.replace(/\.json$/,''))return null;
           return j;
         }catch(er){cache.delete(name);if(!(er&&er.name==='NotFoundError'))_bad.add(name.replace(/\.json$/,''));return null}
@@ -3489,7 +3507,7 @@ const storage={
       const dir=await ph.getDirectoryHandle('audit');
       const fh=await dir.getFileHandle(ym+'.jsonl');
       const txt=await (await fh.getFile()).text();
-      return txt.trim().split('\n').filter(Boolean).map(l=>{try{return JSON.parse(l)}catch(_){return null}}).filter(Boolean);
+      return txt.trim().split('\n').filter(Boolean).map(l=>{try{return _safeParse(l)}catch(_){return null}}).filter(Boolean);
     }catch(_){return []}
   },
   /* 【v.050】audit ディレクトリ内に存在する全ての YYYY-MM.jsonl を列挙して降順ソート。
@@ -3555,7 +3573,9 @@ const storage={
   recentPutFail(pid){const f=this._lastPutFail;return (f&&f.pid===pid&&Date.now()-f.at<15000)?f.msg:null},
   _parseRef(ref){if(ref.startsWith('r2:')){const i=ref.indexOf('|');return{proj:ref.slice(3,i),path:ref.slice(i+1),backend:'r2'}}if(ref.startsWith('p:')){const i=ref.indexOf('|');return{proj:ref.slice(2,i),path:ref.slice(i+1),backend:'folder'}}return{proj:null,path:ref,backend:'folder'}},
   async _fileHandle(ref,create){const {proj,path}=this._parseRef(ref);const parts=path.split('/');const fn=parts.pop();let root=this.rootHandle;if(proj){root=await this.projRoot(proj);if(!root)return null}if(!root)return null;let dir=root;for(const p of parts)if(p)dir=await dir.getDirectoryHandle(p,{create:create===true});return{dir,fn};},
-  async delMedia(ref){if(!ref)return;try{if(ref.startsWith('idb:'))await idbDel('blobs',ref.slice(4));else if(ref.startsWith('r2:')){const {proj,path}=this._parseRef(ref);await this._r2.del('projects/'+proj+'/'+path)}else{const h=await this._fileHandle(ref);if(h)await h.dir.removeEntry(h.fn)}}catch(e){}const u=this.urlCache.get(ref);if(u){URL.revokeObjectURL(u);this.urlCache.delete(ref)}},
+  /* pid：消すファイルが属するはずのプロジェクト。参照（版の file など）は共有データから来るので、別プロジェクトのファイルや
+     ../ を含む参照は消さない（2026-12-16。以前は細工した参照で、接続中の別プロジェクトのファイルを消せた） */
+  async delMedia(ref,pid){if(!ref)return;if(!ref.startsWith('idb:')){try{const pr=this._parseRef(ref);if((pid&&pr.proj&&pr.proj!==pid)||String(pr.path||'').split('/').some(x=>x==='..'||x==='.'||x==='')){console.warn('[laycat] 削除しない参照',ref);return}}catch(_){return}}try{if(ref.startsWith('idb:'))await idbDel('blobs',ref.slice(4));else if(ref.startsWith('r2:')){const {proj,path}=this._parseRef(ref);await this._r2.del('projects/'+proj+'/'+path)}else{const h=await this._fileHandle(ref);if(h)await h.dir.removeEntry(h.fn)}}catch(e){}const u=this.urlCache.get(ref);if(u){URL.revokeObjectURL(u);this.urlCache.delete(ref)}},
   async getURL(ref){if(!ref)return null;if(this.urlCache.has(ref)){const u=this.urlCache.get(ref);this.urlCache.delete(ref);this.urlCache.set(ref,u);return u}let blob=null;try{if(ref.startsWith('idb:'))blob=await idbGet('blobs',ref.slice(4));else if(ref.startsWith('r2:')){const {proj,path}=this._parseRef(ref);blob=await this._r2.getBlob('projects/'+proj+'/'+path)}else{const h=await this._fileHandle(ref);if(h)blob=await (await h.dir.getFileHandle(h.fn)).getFile()}}catch(e){return null}if(!blob)return null;const url=URL.createObjectURL(blob);this.urlCache.set(ref,url);this._evictUrlCache(ref);return url},
   /* v.034：URL キャッシュの LRU 追い出し。画面上の <video>（REEL の iframe 含む）や REEL クリップが
      参照中の blob URL は revoke しない。ショットページ／アノテ窓は urlCache.get() の同期参照で
@@ -3995,7 +4015,7 @@ async function _cleanupShotJsonStatuses(pid){
       try{
         const fh=await dir.getFileHandle(name);
         const txt=await (await fh.getFile()).text();
-        const parsed=JSON.parse(txt);
+        const parsed=_safeParse(txt);
         if(!parsed||!Array.isArray(parsed.nodes))return;
         let hit=false;
         for(const n of parsed.nodes){
@@ -4336,9 +4356,19 @@ function _applyShotFileIntoDB(pid,file){
      - 全要素に id があれば、id 一致要素は「既存インスタンスを in-place マージ」で再利用
      - それ以外は length=0 + push で in-place 置換（配列参照は維持）
    ・target には存在するが source に無いキー：削除（tombstone 等の消失を除く用）*/
+/* 【セキュリティ・2026-12-16】共有ファイルの "__proto__"・"constructor"・"prototype" キーは捨てる。
+   合流（_deepMergeInPlace など）でこれらを書くと、ブラウザ全体の既定値（Object.prototype）が書き換わり、
+   画面の文字列としてスクリプトを仕込めた（プロトタイプ汚染）。読み込み（_safeParse）と合流の両方で防ぐ */
+function _badKey(k){return k==='__proto__'||k==='constructor'||k==='prototype'}
+function _safeParse(txt){
+  txt=String(txt);
+  if(!/__proto__|constructor|prototype|\\u/.test(txt))return JSON.parse(txt);  /* 速い経路（危険な文字列が無ければそのまま） */
+  return JSON.parse(txt,(k,v)=>_badKey(k)?undefined:v);
+}
 function _deepMergeInPlace(target, source){
   if(!target||!source)return;
   for(const k of Object.keys(source)){
+    if(_badKey(k))continue;
     const sv=source[k];
     if(Array.isArray(sv)){
       if(!Array.isArray(target[k]))target[k]=[];
@@ -4656,6 +4686,13 @@ function _mergeSkelNode3(bn,on,tn){
   return m;
 }
 function _mergeSkeletonForSave(pid,baseData,meta,remote,shotOfNode){
+  const out=_mergeSkeletonForSave0(pid,baseData,meta,remote,shotOfNode);
+  /* パスワードの設定（enc・passSalt・passHash）は合流しない（手元の鍵と食い違う骨格を書かない）。他の人の変更は、_pwChanged で保存自体を止める */
+  try{const mr=(meta.nodes||[]).find(n=>n&&n.id===pid),or=(out.nodes||[]).find(n=>n&&n.id===pid);
+    if(mr&&or&&or!==mr){const o2=Object.assign({},or);for(const k of ['enc','passSalt','passHash']){if(k in mr)o2[k]=mr[k];else delete o2[k]}out.nodes=out.nodes.map(n=>n===or?o2:n)}}catch(_){}
+  return out;
+}
+function _mergeSkeletonForSave0(pid,baseData,meta,remote,shotOfNode){
   const idMap=arr=>new Map((arr||[]).filter(n=>n&&n.id).map(n=>[n.id,n]));
   const rm=idMap(remote.nodes),om=idMap(meta.nodes),bm=idMap(baseData&&baseData.nodes);
   const tombs=m=>{const r=m.get(pid);return new Set(((r&&r._tomb)||[]).map(t=>t&&t.id).filter(Boolean))};
@@ -5228,6 +5265,7 @@ async function _persistNow(){
              失敗時は従来通り凍結 ps を使う（安全側フォールバック）。 */
           if(_splitBaseline[e.id]){_saveCache.proj[e.id]=_splitBaseline[e.id];delete _splitBaseline[e.id]} /* 実際に書いた内容（_freezeOnSave を参照） */
           else try{_saveCache.proj[e.id]=JSON.stringify(projectData(e.id))}catch(_){_saveCache.proj[e.id]=ps}
+          {const _r=getNode(e.id);if(_r)_encAtSync.set(e.id,!!_r.enc)} /* 骨格を書けた＝ファイルのパスワード設定は手元と同じ */
         }
       }
     }
@@ -5382,7 +5420,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.16.005';
+const APP_VERSION='2026.12.16.006';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -14096,7 +14134,7 @@ function logItem(node,v){
         }catch(_){_saved=false}
       }
       if(_saved){
-        await storage.delMedia(v.file);await storage.delMedia(v.thumb);if(Array.isArray(v.frames))for(const fr of v.frames){await storage.delMedia(fr.file);if(fr.cache)await storage.delMedia(fr.cache)/* 旧データ互換：以前 fr.cache に保存していた JPEG も残っていれば消す */}
+        const _mp=rootOf(node).id;await storage.delMedia(v.file,_mp);await storage.delMedia(v.thumb,_mp);if(Array.isArray(v.frames))for(const fr of v.frames){await storage.delMedia(fr.file,_mp);if(fr.cache)await storage.delMedia(fr.cache,_mp)/* 旧データ互換：以前 fr.cache に保存していた JPEG も残っていれば消す */}
       }else{
         toast('保存を確認できなかったため、動画ファイルの削除は見送りました（版の一覧からは外しています）');
       }
@@ -14723,11 +14761,11 @@ function typeSelector(initial,onChange,opts){
   const svgR='<svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">'+ICONS.film+'</svg>';
   let optE=null;
   if(threeWay){
-    optE=el('button','seg-opt');optE.type='button';optE.innerHTML=svgS+epLabel+'<small>'+epSub+'</small>';
+    optE=el('button','seg-opt');optE.type='button';optE.innerHTML=svgS;optE.appendChild(document.createTextNode(String(epLabel)));optE.appendChild(el('small',null,String(epSub)));
     seg.appendChild(optE);
   }
-  const optS=el('button','seg-opt');optS.type='button';optS.innerHTML=svgS+labels.section+'<small>'+subs.section+'</small>';
-  const optR=el('button','seg-opt');optR.type='button';optR.innerHTML=svgR+labels.review+'<small>'+subs.review+'</small>';
+  const optS=el('button','seg-opt');optS.type='button';optS.innerHTML=svgS;optS.appendChild(document.createTextNode(String(labels.section)));optS.appendChild(el('small',null,String(subs.section)));
+  const optR=el('button','seg-opt');optR.type='button';optR.innerHTML=svgR;optR.appendChild(document.createTextNode(String(labels.review)));optR.appendChild(el('small',null,String(subs.review)));
   const cutVal=threeWay?'cut':'section';
   const taskVal=threeWay?'task':'review';
   const apply=()=>{
@@ -15744,11 +15782,16 @@ function openRename(node){
       inner.appendChild(memWrap);
       /* プロジェクトのパスワード保護（画面上のアクセス制限） */
       const _pwSet=!!(node.passHash||node.enc);
+      const _pwCan=_canEditMembers(node); /* パスワードの設定・変更・解除はオーナーと運営だけ（メンバーの編集と同じ規則） */
       sec(secN++,'🔒','パスワード保護','設定すると、このプロジェクトを開くときにパスワードを要求します。データはパスワードから導出した鍵で暗号化して保存されるため、パスワードを知らない人はフォルダを直接開いても中身を読めません（動画・画像本体は除く）。');
       inner.appendChild(el('div','form-label','現在の状態：'+(_pwSet?'✅ 設定済み':'⚪ 未設定')));
+      if(!_pwCan)inner.appendChild(el('div','form-label','パスワードの設定・変更・解除は、プロジェクトのオーナーと運営だけができます。'));
+      if(_pwCan){
       pwNew=frow(_pwSet?'新しいパスワード':'パスワード','input');pwNew.f.type='password';pwNew.f.placeholder=_pwSet?'変更する場合のみ入力':'パスワードを設定';inner.appendChild(pwNew.r);
       pwConf=frow('確認（再入力）','input');pwConf.f.type='password';inner.appendChild(pwConf.r);
-      if(_pwSet){const rr=el('label','form-check');rr.style.cssText='display:flex;align-items:center;gap:8px;margin:6px 0';pwRemove=el('input');pwRemove.type='checkbox';rr.appendChild(pwRemove);rr.appendChild(el('span','form-label','パスワード保護を解除する（誰でも開けるようになります）'));rr.querySelector('.form-label').style.margin='0';inner.appendChild(rr)}
+      inner.appendChild(el('div','form-label','※ パスワードを設定・変更・解除すると、このプロジェクトのファイルをすべて作り直します。古い版（Beta）で開いている人や、ほかに開いている人は、そのあと保存できなくなるので、全員に閉じてもらってから行ってください。'));
+      }
+      if(_pwSet&&_pwCan){const rr=el('label','form-check');rr.style.cssText='display:flex;align-items:center;gap:8px;margin:6px 0';pwRemove=el('input');pwRemove.type='checkbox';rr.appendChild(pwRemove);rr.appendChild(el('span','form-label','パスワード保護を解除する（誰でも開けるようになります）'));rr.querySelector('.form-label').style.margin='0';inner.appendChild(rr)}
       inner.appendChild(el('div','form-label','※ パスワードを設定すると、プロジェクトデータ（コメント・ノート等のメタデータ）はパスワードから導出した鍵で暗号化して保存されます。パスワードが分からないと中身は復号できません。ただし動画・画像ファイル本体（media/ 配下）は暗号化対象外です。パスワードを紛失すると復号できなくなる点にご注意ください。'));
       /* 監査ログビューア（現場の巻き戻り再発調査用） */
       sec(secN++,'📜','ステータス変更 監査ログ','v.049 以降のすべてのステータス変更を記録しています。巻き戻り事故の原因調査に使えます。');
@@ -15893,6 +15936,10 @@ function openRename(node){
       /* プロジェクトのパスワード保護：新規入力があれば設定/変更、解除チェックで削除 */
       /* 暗号化済みのプロジェクトの変更・解除は、保存のあとで全ファイルを作り直す（rekeyProject）。ここでは手元を変えない */
       let _rekeyReq=null;
+      if(!node.parentId&&((pwRemove&&pwRemove.checked)||(pwNew&&pwNew.f.value))){
+        if(!_canEditMembers(node)){toast('パスワードの設定・変更・解除は、オーナーと運営だけができます');return}
+        if(!confirm('パスワードを'+((pwRemove&&pwRemove.checked)?'解除':(node.enc||node.passHash)?'変更':'設定')+'すると、このプロジェクトのファイルをすべて作り直します。\n古い版（Beta）で開いている人や、ほかに開いている人は、そのあと保存できなくなります（読み込み直せば開けます）。\n全員に閉じてもらってから行ってください。続けますか？'))return;
+      }
       if(!node.parentId){
         const _isEnc=!!(node.enc&&hasSubtle()&&projKey(node.id));
         if(_isEnc&&pwRemove&&pwRemove.checked)_rekeyReq={pw:null};
@@ -15914,15 +15961,21 @@ function openRename(node){
         if(projThumbUrlTmp){try{URL.revokeObjectURL(projThumbUrlTmp)}catch(_){}}
       }
       await persist();closeModal();render();resolveThumbs();
-      if(!_rekeyReq&&!node.parentId&&node.enc&&projKey(node.id))_encryptPlainBackups(node.id).catch(()=>{}); /* 初めてパスワードを設定したとき */
+      /* 初めてパスワードを設定したとき：平文のまま残っているショット・提出・リール・ステータス（R2）・退避も、今の鍵で暗号化する
+         （以前は変更したショットしか暗号化されず、残りは平文のままだった） */
+      if(!_rekeyReq&&!node.parentId&&node.enc&&projKey(node.id)&&pwNew&&pwNew.f.value){
+        const _r0=await rekeyProject(node.id,null,{target:{salt:node.passSalt,key:projKey(node.id)}});
+        if(_r0.ok)toast('パスワードを設定し、'+_r0.done+' 件のファイルを暗号化しました',6000);
+        else toast('パスワードは設定しましたが、一部のファイルを暗号化できませんでした（'+(_r0.reason||'')+'）。もう一度保存すると続きを行います',10000);
+      }
       if(_rekeyReq){
         const r=await rekeyProject(node.id,_rekeyReq.pw);
         const why={locked:'プロジェクトが開かれていません',busy:'作り直しの最中です',unsaved:'保存できていない変更があります。保存できてからもう一度お試しください',
           list:'ファイルの一覧を読めませんでした',skeleton:'設定ファイルを読めませんでした',read:'読めないファイルがあります',decrypt:'今のパスワードで開けないファイルがあります',
-          'pending-mismatch':'前回途中で止まったときと同じ新しいパスワードを入力してください'}[r.reason];
+          'pending-mismatch':'前回途中で止まったときと同じ新しいパスワードを入力してください',foreign:'ほかの人が同時にパスワードを変えた可能性があります（今のパスワードで開けないファイルがあります）'}[r.reason];
         if(r.ok){if(_rekeyReq.pw){markUnlocked(node.id);_encryptPlainBackups(node.id).catch(()=>{})}else unlockedSet().delete(node.id);toast(_rekeyReq.pw?'パスワードを変更しました（'+r.done+' 件のファイルを作り直しました）':'パスワードを解除しました（'+r.done+' 件のファイルを平文に戻しました）',6000)}
-        else if(r.reason==='write'||r.reason==='write-skeleton')toast('パスワードの変更が途中で止まりました（'+r.done+' / '+r.total+'）。今までのパスワードのまま使えます。同じ新しいパスワードでもう一度保存すると、続きから行います',12000);
-        else toast('パスワードを変更できませんでした：'+(why||r.reason)+'（ファイルは変わっていません）',10000);
+        else if(r.reason==='write'||r.reason==='write-skeleton')toast(_rekeyReq.pw?('パスワードの変更が途中で止まりました（'+r.done+' / '+r.total+'）。今までのパスワードのまま使えます。同じ新しいパスワードでもう一度保存すると、続きから行います'):('パスワードの解除が途中で止まりました（'+r.done+' / '+r.total+'）。パスワードは付いたままです。もう一度解除を保存すると、続きから行います'),12000);
+        else toast('パスワードを'+(_rekeyReq.pw?'変更':'解除')+'できませんでした：'+(why||r.reason)+(r.file?'（'+r.file+'）':'')+(r.done?'':'（ファイルは変わっていません）'),10000);
         render();resolveThumbs();
       }};
     /* v.025：レガシー（section+review 子）ショットが 1 つでもある場合、Simple B に変換するボタンを表示。
@@ -16390,41 +16443,42 @@ function projEncLocked(id){const r=getNode(id);return !!(r&&r.enc&&!projKey(id))
 async function encryptProjectData(id,data){
   const key=projKey(id);const nodes=data&&data.nodes||[];const root=nodes.find(n=>n.id===id)||nodes[0];
   if(!key||!root||!hasSubtle())return null;
-  const salt=root.passSalt||genSalt();const iv=self.crypto.getRandomValues(new Uint8Array(12));
+  const mr=getNode(id);const salt=mr&&mr.passSalt;if(!salt)return null; /* 鍵と一緒に覚えた印（手元のルート）だけを使う。以前は保存する中身のルートに印が無いと乱数を付け、誰も開けない骨格になった */
+  const iv=self.crypto.getRandomValues(new Uint8Array(12));
   const ct=await self.crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify(data)));
   return {enc:1,id,name:data.name||root.name||'',createdAt:root.createdAt||nowIso(),salt,iv:_hex(iv.buffer),ct:_b64(ct)};
 }
 /* リール配列を暗号化した封筒（同じプロジェクト鍵を使用） */
 async function encryptReels(id,reels){
   const key=projKey(id);if(!key||!hasSubtle())return null;
-  const root=getNode(id);const salt=(root&&root.passSalt)||genSalt();const iv=self.crypto.getRandomValues(new Uint8Array(12));
+  const root=getNode(id);const salt=root&&root.passSalt;if(!salt)return null;const iv=self.crypto.getRandomValues(new Uint8Array(12));
   const ct=await self.crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify({reels:reels||[]})));
   return {enc:1,id,kind:'reels',salt,iv:_hex(iv.buffer),ct:_b64(ct)};
 }
-async function decryptReels(id,env){const key=projKeyFor(id,env);if(!key)return null;try{const iv=_unhex(env.iv);const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv},key,_unb64(env.ct));const o=JSON.parse(new TextDecoder().decode(buf));return Array.isArray(o.reels)?o.reels:null}catch(e){return null}}
+async function decryptReels(id,env){const key=projKeyFor(id,env);if(!key)return null;try{const iv=_unhex(env.iv);const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv},key,_unb64(env.ct));const o=_safeParse(new TextDecoder().decode(buf));return Array.isArray(o.reels)?o.reels:null}catch(e){return null}}
 /* 個別サブミット JSON を暗号化した封筒（同じプロジェクト鍵） */
 async function encryptSubmit(id,submit){
   const key=projKey(id);if(!key||!hasSubtle())return null;
-  const root=getNode(id);const salt=(root&&root.passSalt)||genSalt();const iv=self.crypto.getRandomValues(new Uint8Array(12));
+  const root=getNode(id);const salt=root&&root.passSalt;if(!salt)return null;const iv=self.crypto.getRandomValues(new Uint8Array(12));
   const ct=await self.crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify(submit||{})));
   return {enc:1,id,kind:'submit',salt,iv:_hex(iv.buffer),ct:_b64(ct)};
 }
-async function decryptSubmit(id,env){const key=projKeyFor(id,env);if(!key)return null;try{const iv=_unhex(env.iv);const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv},key,_unb64(env.ct));return JSON.parse(new TextDecoder().decode(buf))}catch(e){return null}}
+async function decryptSubmit(id,env){const key=projKeyFor(id,env);if(!key)return null;try{const iv=_unhex(env.iv);const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv},key,_unb64(env.ct));return _safeParse(new TextDecoder().decode(buf))}catch(e){return null}}
 /* 個別ショット JSON を暗号化した封筒（同じプロジェクト鍵） */
 async function encryptShot(id,shot){
   const key=projKey(id);if(!key||!hasSubtle())return null;
-  const root=getNode(id);const salt=(root&&root.passSalt)||genSalt();const iv=self.crypto.getRandomValues(new Uint8Array(12));
+  const root=getNode(id);const salt=root&&root.passSalt;if(!salt)return null;const iv=self.crypto.getRandomValues(new Uint8Array(12));
   const ct=await self.crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify(shot||{})));
   return {enc:1,id,kind:'shot',salt,iv:_hex(iv.buffer),ct:_b64(ct)};
 }
-async function decryptShot(id,env){const key=projKeyFor(id,env);if(!key)return null;try{const iv=_unhex(env.iv);const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv},key,_unb64(env.ct));return JSON.parse(new TextDecoder().decode(buf))}catch(e){return null}}
+async function decryptShot(id,env){const key=projKeyFor(id,env);if(!key)return null;try{const iv=_unhex(env.iv);const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv},key,_unb64(env.ct));return _safeParse(new TextDecoder().decode(buf))}catch(e){return null}}
 /* 未解錠プロジェクトの封筒を復号（パスワード検証も兼ねる：GCMタグ不一致＝パスワード誤り） */
 async function decryptProject(id,pw){
   const env=storage._enc.get(id);if(!env)return {ok:false};
   try{
     const key=await deriveKey(pw,env.salt);const iv=_unhex(env.iv);
     const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv},key,_unb64(env.ct));
-    const data=JSON.parse(new TextDecoder().decode(buf));
+    const data=_safeParse(new TextDecoder().decode(buf));
     (state._projKeys=state._projKeys||{})[id]=key;_projKeyRing(id)[env.salt]=key;_saltMiss.delete(id);
     return {ok:true,data};
   }catch(e){return {ok:false}}
@@ -16443,7 +16497,7 @@ async function decryptProject(id,pw){
 const _rekeyBusy=new Set();
 const _rekeyPending={}; /* pid → {salt, key, check}：途中で止まった作り直しの行き先（このタブのメモリだけ） */
 async function _encWith(key,obj){const iv=self.crypto.getRandomValues(new Uint8Array(12));const ct=await self.crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify(obj)));return {iv:_hex(iv.buffer),ct:_b64(ct)}}
-async function _decWith(key,env){const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv:_unhex(env.iv)},key,_unb64(env.ct));return JSON.parse(new TextDecoder().decode(buf))}
+async function _decWith(key,env){const buf=await self.crypto.subtle.decrypt({name:'AES-GCM',iv:_unhex(env.iv)},key,_unb64(env.ct));return _safeParse(new TextDecoder().decode(buf))}
 /* 作り直す候補のファイル（相対パス）。laycat.project.json は含めない（最後に別に書く）。読めなかったら null */
 async function _rekeyList(pid){
   const out=[];
@@ -16483,8 +16537,31 @@ async function _rekeyWrite(pid,rel,obj,etag){
   try{const parts=rel.split('/'),name=parts.pop();await storage._write(()=>parts.length?storage._subdir(parts.join('/'),ph,true):ph,name,JSON.stringify(obj,null,2));return true}catch(_){return false}
 }
 /* 封筒 1 つを、行き先（tgt.key があれば新しい鍵、無ければ平文）に作り替える。すでに行き先の鍵なら null（書かない） */
-async function _rekeyEnvelope(pid,env,tgt,isSkel,mutInner){
-  if(!env||!env.enc)return null;                                  /* 平文のファイルは触らない */
+/* 暗号化の対象のファイルか（パスワードを設定・変更したとき、平文で残っていたら暗号化する）。NAS のステータスは対象外（既知・TODO 2） */
+function _rekeyEncryptable(pid,rel){
+  return /^shots\/[^/]+\.json$/.test(rel)||/^shots\/backup\/[^/]+\.json$/.test(rel)||/^submits\/[^/]+\.json$/.test(rel)||rel==='reels/reels.json'
+    ||/^lay(na|cat)\.project\.conflict-.*\.json$/i.test(rel)||(storage._backend(pid)==='r2'&&/^status\/[^/]+\.json$/.test(rel));
+}
+function _rekeyIsBackup(rel){return /^shots\/backup\//.test(rel)||/^lay(na|cat)\.project\.conflict-/i.test(rel)}
+/* 作り直しが要るか（行き先の鍵でない封筒／暗号化すべき平文） */
+function _rekeyNeeds(pid,rel,data,tgt){
+  if(!data)return false;
+  if(data.enc)return !(tgt.key&&data.salt===tgt.salt);
+  return !!tgt.key&&_rekeyEncryptable(pid,rel);
+}
+async function _rekeyEnvelope(pid,env,tgt,isSkel,mutInner,rel){
+  if(!env)return null;
+  if(!env.enc){                                                    /* 平文：設定・変更のときは暗号化する（以前は平文のまま残っていた） */
+    if(!tgt.key||isSkel||!_rekeyEncryptable(pid,rel||''))return null;
+    const conflict=/^lay(na|cat)\.project\.conflict-/i.test(rel);
+    const kind=/^submits\//.test(rel)?'submit':rel==='reels/reels.json'?'reels':/^status\//.test(rel)?'status':conflict?null:'shot';
+    const inner=kind==='reels'?{reels:Array.isArray(env)?env:(Array.isArray(env.reels)?env.reels:[])}:env;
+    const e=await _encWith(tgt.key,inner);
+    const out=conflict?{enc:1,id:pid,name:env.name||'',createdAt:env.createdAt||nowIso(),salt:tgt.salt,iv:e.iv,ct:e.ct}:{enc:1,id:pid,kind,salt:tgt.salt,iv:e.iv,ct:e.ct};
+    if(kind==='status'&&env.shotId)out.shotId=env.shotId;
+    if(!Array.isArray(env)&&env._rev!=null)out._rev=env._rev;
+    return out;
+  }
   if(tgt.key&&env.salt===tgt.salt&&!isSkel)return null;            /* 作り直し済み（途中から再開したとき） */
   const key=projKeyFor(pid,env);if(!key)throw new Error('no-key');
   const inner=await _decWith(key,env);                             /* 復号できなければ例外（呼び出し側で中止） */
@@ -16498,6 +16575,21 @@ async function _rekeyEnvelope(pid,env,tgt,isSkel,mutInner){
   const out=Object.assign({},env,{salt:tgt.salt,iv:e.iv,ct:e.ct});
   if(isSkel&&inner&&inner._rev!=null)out._rev=inner._rev;
   return out;
+}
+/* 1 ファイルを作り直す。読み直しても中身が同じであることを確かめてから書く（NAS は条件付き保存が無いので、
+   読んでから書くまでの間に他の人が書いた変更を消さないように。R2 は ETag で守る）。戻り値：'ok'|'skip'|'nokey'|'fail' */
+async function _rekeyOne(pid,rel,tgt){
+  for(let t=0;t<5;t++){
+    const r=await _rekeyRead(pid,rel);if(!r.ok)return 'fail';
+    if(!_rekeyNeeds(pid,rel,r.data,tgt))return 'skip';
+    let out=null;try{out=await _rekeyEnvelope(pid,r.data,tgt,false,null,rel)}catch(_){return 'nokey'}
+    if(out===null)return 'skip';
+    if(storage._backend(pid)!=='r2'){const r2=await _rekeyRead(pid,rel);if(!r2.ok)return 'fail';if(JSON.stringify(r2.data)!==JSON.stringify(r.data))continue}
+    const w=await _rekeyWrite(pid,rel,out,r.etag);
+    if(w==='conflict')continue;
+    return w!==false?'ok':'fail';
+  }
+  return 'fail';
 }
 /* newPw：新しいパスワード（null＝解除）。opts.target={salt,key}：途中で止まった作り直しの続き（行き先の鍵を直接渡す） */
 async function rekeyProject(pid,newPw,opts){
@@ -16533,29 +16625,31 @@ async function rekeyProject(pid,newPw,opts){
     const skel0=await _rekeyRead(pid,'laycat.project.json');
     if(!skel0.ok||!skel0.data||!skel0.data.enc)return {ok:false,reason:'skeleton'};
     try{await _decWith(projKeyFor(pid,skel0.data),skel0.data)}catch(_){return {ok:false,reason:'skeleton'}}
-    const todo=[];
+    const todo=[],skipped=[];
     for(const rel of list){
-      const r=await _rekeyRead(pid,rel);if(!r.ok)return {ok:false,reason:'read',file:rel};
-      if(!r.data||!r.data.enc)continue;
-      if(tgt.key&&r.data.salt===tgt.salt)continue;
-      try{await _decWith(projKeyFor(pid,r.data),r.data)}catch(_){return {ok:false,reason:'decrypt',file:rel}}
+      const r=await _rekeyRead(pid,rel);
+      /* 読めない・復号できない退避（バックアップ・conflict）は作り直さず飛ばす（以前は 1 つでもあると変更できなかった） */
+      if(!r.ok){if(_rekeyIsBackup(rel)){skipped.push(rel);continue}return {ok:false,reason:'read',file:rel}}
+      if(!_rekeyNeeds(pid,rel,r.data,tgt))continue;
+      if(r.data.enc){try{await _decWith(projKeyFor(pid,r.data),r.data)}catch(_){if(_rekeyIsBackup(rel)){skipped.push(rel);continue}return {ok:false,reason:'decrypt',file:rel}}}
       todo.push(rel);
     }
     total=todo.length+1;
-    /* ③ 1 つずつ読み直して書き直す（読んだ後に他の人が書いていたら、R2 は読み直してやり直す） */
-    for(const rel of todo){
-      let ok=false;
-      for(let t=0;t<5&&!ok;t++){
-        const r=await _rekeyRead(pid,rel);if(!r.ok)break;
-        let out=null;try{out=await _rekeyEnvelope(pid,r.data,tgt,false)}catch(_){break}
-        if(out===null){ok=true;break}
-        const w=await _rekeyWrite(pid,rel,out,r.etag);
-        if(w==='conflict')continue;
-        ok=w!==false;
+    /* ③ 1 つずつ読み直して書き直す */
+    const doList=async(rels,leftover)=>{
+      for(const rel of rels){
+        const res=await _rekeyOne(pid,rel,tgt);
+        if(res==='nokey'){if(_rekeyIsBackup(rel)){skipped.push(rel);continue}return {ok:false,reason:leftover?'foreign':'decrypt',file:rel,done,total}}
+        if(res==='fail'){if(_rekeyIsBackup(rel)){skipped.push(rel);continue}_rekeyPartial(pid,done,total);return {ok:false,reason:'write',file:rel,done,total}}
+        if(res==='ok')done++;
+        if(!leftover)prog('パスワードを変更しています… '+done+' / '+total);
       }
-      if(!ok){_rekeyPartial(pid,done,total);return {ok:false,reason:'write',file:rel,done,total}}
-      done++;prog('パスワードを変更しています… '+done+' / '+total);
-    }
+      return null;
+    };
+    let er=await doList(todo,false);if(er)return er;
+    /* 作り直しの間に、他の人が新しく作ったファイル（ショット・提出・ステータスなど）が古い鍵のまま残らないよう、もう一度一覧を取る。
+       今の鍵で読めない（他の人が同時に別のパスワードへ変えた）ものがあれば、ここで止めて知らせる */
+    {const l2=await _rekeyList(pid);if(!l2)return {ok:false,reason:'list'};er=await doList(l2.filter(r=>!todo.includes(r)&&!skipped.includes(r)),true);if(er)return er}
     /* ④ 最後に laycat.project.json（ここで初めて、開くときのパスワードが変わる） */
     let okS=false,newRev=0;
     for(let t=0;t<5&&!okS;t++){
@@ -16575,12 +16669,15 @@ async function rekeyProject(pid,newPw,opts){
     }
     if(!okS){_rekeyPartial(pid,done,total);return {ok:false,reason:'write-skeleton',done,total}}
     done++;
+    /* 骨格を書く直前に作られたものが残っていないか、最後にもう一度だけ見る（失敗しても全体は成功とする） */
+    try{const l3=await _rekeyList(pid);if(l3)for(const rel of l3){if(skipped.includes(rel))continue;const res=await _rekeyOne(pid,rel,tgt);if(res==='ok')done++;else if(res!=='skip')console.warn('[laycat] 作り直しの後片付けで残ったファイル',rel,res)}}catch(_){}
+    if(skipped.length){try{console.info('[laycat] 読めないため作り直さなかった退避ファイル',skipped)}catch(_){}}
     /* 手元をファイルにそろえる */
     if(tgt.key){root.passSalt=tgt.salt;root.enc=1;delete root.passHash;state._projKeys[pid]=tgt.key}
     else{delete root.enc;delete root.passSalt;delete root.passHash;if(state._projKeys)delete state._projKeys[pid];storage._enc.delete(pid)}
     _revBucket(pid).project=newRev;
     try{const bl=JSON.parse(_saveCache.proj[pid]);const br=(bl.nodes||[]).find(n=>n&&n.id===pid);if(br){for(const k of ['enc','passSalt','passHash'])if(k in root)br[k]=root[k];else delete br[k];_saveCache.proj[pid]=JSON.stringify(bl)}}catch(_){}
-    delete _rekeyPending[pid];_saltMiss.delete(pid);delete _refreshCache[pid];delete _mySkelWrites[pid];
+    delete _rekeyPending[pid];_saltMiss.delete(pid);delete _refreshCache[pid];delete _mySkelWrites[pid];_encAtSync.set(pid,!!root.enc);
     try{for(const k of Object.keys(storage._splitTextCache))if(k.startsWith(pid+'/'))delete storage._splitTextCache[k]}catch(_){}
     return {ok:true,done,total};
   }finally{
@@ -16593,9 +16690,9 @@ function _resumeRekeyPrompt(pid){
   const miss=_saltMiss.get(pid);if(!miss||_rekeyBusy.has(pid))return;
   const root=getNode(pid);
   openModal(body=>{
-    const inner=mHead(body,'🔒 パスワードの変更が途中で止まっています',(root&&root.name)||'');
-    inner.appendChild(el('div','form-label','「'+((root&&root.name)||'')+'」は、パスワードの変更の途中で止まったため、今のパスワードで開けないファイルがあります。変更後のパスワードを入力すると、続きを行います（変更後のパスワードで開くようになります）。'));
-    const r=frow('変更後のパスワード','input');r.f.type='password';inner.appendChild(r.r);
+    const inner=mHead(body,'🔒 別のパスワードで保存されたファイルがあります',(root&&root.name)||'');
+    inner.appendChild(el('div','form-label','「'+((root&&root.name)||'')+'」には、パスワードの変更が途中で止まったなどの理由で、今のパスワードで開けないファイルがあります。そのファイルのパスワード（変更前または変更後）を入力すると、すべて今のパスワードにそろえます。'));
+    const r=frow('もう一方のパスワード','input');r.f.type='password';inner.appendChild(r.r);
     const err=el('div','pl-err','パスワードが違います');err.style.visibility='hidden';inner.appendChild(err);
     const later=el('button','btn btn-ghost','あとで');later.onclick=closeModal;
     const go=el('button','btn btn-primary','続ける');
@@ -16605,9 +16702,11 @@ function _resumeRekeyPrompt(pid){
         const key=await deriveKey(r.f.value,miss.salt);
         try{await _decWith(key,miss.env)}catch(_){err.style.visibility='visible';return}
         _projKeyRing(pid)[miss.salt]=key;closeModal();
-        const res=await rekeyProject(pid,null,{target:{salt:miss.salt,key}});
-        if(res.ok){toast('パスワードの変更を最後まで行いました。読み込み直したあと、変更後のパスワードで開いてください',8000);setTimeout(()=>location.reload(),2500)}
-        else toast('続きを行えませんでした（'+res.reason+'）。ファイルは変わっていません',10000);
+        /* 今のパスワード（いま開いたときのもの）にそろえる。止まったのが変更前・変更後のどちらでも、これで全部読めるようになる */
+        const rt=getNode(pid);
+        const res=await rekeyProject(pid,null,{target:{salt:rt.passSalt,key:projKey(pid)}});
+        if(res.ok){toast('ファイルを今のパスワードにそろえました。パスワードを変えたい場合は、もう一度設定画面から変更してください',10000);_saltMiss.delete(pid);setTimeout(()=>location.reload(),3000)}
+        else toast('そろえられませんでした（'+res.reason+(res.file?'：'+res.file:'')+'）。ファイルは変わっていません',10000);
       }finally{go.disabled=false}
     };
     mFoot(body,[later,go]);
@@ -16616,10 +16715,28 @@ function _resumeRekeyPrompt(pid){
 function _rekeyPartial(pid,done,total){try{console.warn('[laycat] パスワードの作り直しが途中で止まりました',{pid,done,total})}catch(_){}}
 /* ほかの人がパスワードを変えた（設定ファイルの印が、手元の鍵の印と違う）ことを 1 回だけ知らせる */
 const _pwChangedShown=new Set();
+/* 他の人がパスワードを設定・変更・解除したと分かったプロジェクト。このタブでは以後書き込まない（古い鍵・古い設定のまま書くと、
+   新しい鍵で読めないファイルや、誰も開けない骨格を作ってしまう）。読み込み直すと消える */
+const _pwChanged=new Set();
 function _notifyPwChanged(pid){
-  if(_pwChangedShown.has(pid)||_rekeyBusy.has(pid))return;_pwChangedShown.add(pid);
+  if(_rekeyBusy.has(pid))return;
+  _pwChanged.add(pid);
+  if(_pwChangedShown.has(pid))return;_pwChangedShown.add(pid);
   const nm=(getNode(pid)&&getNode(pid).name)||'';
-  try{toast('「'+nm+'」のパスワードが変更されました。このままでは保存できないため、ページを読み込み直して新しいパスワードで開いてください',10000)}catch(_){}
+  try{toast('「'+nm+'」のパスワードが変更されました（設定・変更・解除）。このタブからは保存できないため、ページを読み込み直してから開いてください',12000)}catch(_){}
+}
+/* 最後に読み込んだ・保存した時点で、ファイルが暗号化されていたか（pid → true/false）。手元で設定した直後（まだ保存していない）と、
+   他の人が設定・解除したことを区別するため */
+const _encAtSync=new Map();
+/* 読んだ骨格と、最後に読み込んだ・保存した時点のパスワード設定が食い違っていないか（他の人が解除した／新しく設定した）。
+   食い違っていたら _notifyPwChanged（このタブの保存を止める） */
+function _checkPwState(pid,parsed){
+  try{
+    if(!parsed||_rekeyBusy.has(pid)||!_encAtSync.has(pid))return;
+    const was=_encAtSync.get(pid);
+    if(was&&!parsed.enc)_notifyPwChanged(pid);        /* 解除された */
+    else if(!was&&parsed.enc)_notifyPwChanged(pid);   /* 新しく設定された */
+  }catch(_){}
 }
 /* ===== 保存時の競合対策（3-way マージ） =====
    共有フォルダ（Google ドライブ等）で他者が layna.project.json を更新していた場合、
@@ -16697,7 +16814,7 @@ function _mergeNode3(base,ours,theirs){
     const _skipKeys=new Set(['id','versions','comments','_vtomb','_ctomb','_ntomb','_tomb','status','stageHistory',..._legacyKeys]);
     const _allKeys=new Set([...Object.keys(base||{}),...Object.keys(ours||{}),...Object.keys(theirs||{})]);
     for(const k of _allKeys){
-      if(_skipKeys.has(k))continue;
+      if(_skipKeys.has(k)||_badKey(k))continue;
       const oursChanged=js(ours[k])!==js(base[k]);
       const theirsChanged=js(theirs?theirs[k]:undefined)!==js(base[k]);
       if(oursChanged){
@@ -16839,6 +16956,7 @@ function _unionRemoteIntoDB(id,remote,opts){
 function seedProjBaseline(id){
   try{
     if(typeof projEncLocked==='function'&&projEncLocked(id))return;
+    {const _r=getNode(id);if(_r)_encAtSync.set(id,!!_r.enc)}
     const d=projectData(id);
     if(d)_saveCache.proj[id]=JSON.stringify(d);
     /* Phase 3+：ショット/サブミットの baseline も種付け。これにより
@@ -17076,7 +17194,7 @@ async function setProjectPassword(root,pw){
 async function verifyPass(root,pw){if(!root||!root.passHash)return true;return (await hashPass(root.passSalt||'',pw))===root.passHash}
 function unlockedSet(){if(!state._unlocked){state._unlocked=new Set();try{const a=JSON.parse(sessionStorage.getItem('layna.unlocked')||'[]');if(Array.isArray(a))a.forEach(x=>state._unlocked.add(x))}catch(_){}}return state._unlocked}
 function markUnlocked(id){unlockedSet().add(id);try{sessionStorage.setItem('layna.unlocked',JSON.stringify([...state._unlocked]))}catch(_){}}
-function projectLocked(root){return !!(root&&(root.passHash||root.enc)&&!unlockedSet().has(root.id))}
+function projectLocked(root){return !!(root&&(root.passHash||root.enc)&&(!unlockedSet().has(root.id)||(root.enc&&!projKey(root.id))))} /* 再読み込みで鍵が消えたのに「解錠済み」の記録だけ残ると、空のプロジェクトが開いていた */
 /* パスワード解錠画面（プロジェクトを開こうとしたとき） */
 function renderProjectLock(s,root){
   const g=el('div','proj-lock');const box=el('div','pl-box');
@@ -17528,7 +17646,7 @@ async function _doDeleteNode(node,opts){
   }
   /* keepData のときは media を残す。データ削除時のみ従来ロジックを適用（R2 は purge 側で一括なのでスキップ） */
   const _skipMediaDel=keepData||(isProject&&_backend==='r2');
-  if(!_skipMediaDel){for(const n of all)for(const v of n.versions||[]){await storage.delMedia(v.file);await storage.delMedia(v.thumb)}}
+  if(!_skipMediaDel){const _mp=isProject?node.id:rootOf(node).id;for(const n of all)for(const v of n.versions||[]){await storage.delMedia(v.file,_mp);await storage.delMedia(v.thumb,_mp)}}
   const ids=new Set(all.map(n=>n.id));
   if(isProject){
     /* プロジェクト削除時のリール掃除：
@@ -20565,7 +20683,7 @@ function projStageColorMap(root){
   return map;
 }
 /* ルート配下の工程名に対する色（重複回避つき）。ルート不明や一覧外の名前はハッシュ版へフォールバック。 */
-function stageColorFor(root,name){if(!name)return STAGE_GRAY;if(root&&root.stageColors&&root.stageColors[name])return root.stageColors[name];const key=name.toLowerCase().split('/').pop();if(STAGE_COLOR_MAP[key])return STAGE_COLOR_MAP[key];const m=root?projStageColorMap(root):null;return (m&&m.has(name))?m.get(name):stageColor(name);}
+function stageColorFor(root,name){if(!name)return STAGE_GRAY;if(root&&root.stageColors&&typeof root.stageColors[name]==='string'&&/^#[0-9a-fA-F]{3,8}$/.test(root.stageColors[name]))return root.stageColors[name]; /* 色は形式を確かめてから使う（共有ファイルの値で CSS を差し込めないように） */const key=name.toLowerCase().split('/').pop();if(STAGE_COLOR_MAP[key])return STAGE_COLOR_MAP[key];const m=root?projStageColorMap(root):null;return (m&&m.has(name))?m.get(name):stageColor(name);}
 /* 表示中プロジェクトの工程名→色（名前だけ分かる箇所用。重複回避マップを使い、全タブで色を一致させる） */
 function curStageColor(name){const cur=state.currentId?getNode(state.currentId):null;return stageColorFor(cur?rootOf(cur):null,name);}
 /* バッジ配色：そのノードが「工程」（ショット直下のレビュー）のときだけ色付け。
@@ -26929,7 +27047,7 @@ initApp();
         if(!snap.exists())return null;
         const d=snap.data()||{};
         return (typeof d.r2Endpoint==='string'&&d.r2Endpoint)?d.r2Endpoint:null;
-      }catch(e){return null}},
+      }catch(e){return undefined}}, /* 読めなかった（未設定ではない）。呼び出し側は運営の R2 に切り替えない */
       updateTenantR2Endpoint:async(tenantId, endpoint, who)=>{try{
         if(!tenantId)return false;
         const m=await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js");
