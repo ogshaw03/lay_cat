@@ -5324,7 +5324,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.14.004';
+const APP_VERSION='2026.12.16.001';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -10986,6 +10986,8 @@ function buildShotTagsPane(container,shot,root){
    LayCAT では閲覧専用（`readonly` で content 表示）。 */
 async function _loadShotPmMemo(pid,sid){
   try{
+    /* R2：PM Board は projects/<pid>/notes/<sid>.json に書く（以前は R2 を読みに行かず、メモが出なかった） */
+    if(storage._backend(pid)==='r2')return await storage._r2.getJson('projects/'+pid+'/notes/'+sid+'.json',{pid});
     const ph=await storage.projRoot(pid);if(!ph)return null;
     const dir=await ph.getDirectoryHandle('notes');
     const fh=await dir.getFileHandle(sid+'.json');
@@ -11010,7 +11012,11 @@ function buildShotPmMemoPane(container,shot,root){
   wrap.appendChild(body);
   container.appendChild(wrap);
   const _emptyView=()=>{body.textContent='（メモは未記入）';body.style.color='var(--text3)';body.style.fontStyle='italic'};
-  const refresh=()=>{
+  /* R2 は読むたびに通信が 1 回かかる（無料枠は 1 日 10 万回）ので、操作による読み直しは 30 秒に 1 回まで */
+  const _isR2=storage._backend(root.id)==='r2';let _lastAt=0;
+  const refresh=(why)=>{
+    if(_isR2&&why==='act'&&Date.now()-_lastAt<30000)return;
+    _lastAt=Date.now();
     _loadShotPmMemo(root.id,shot.id).then(f=>{
       const memo=(f&&typeof f.memo==='string')?f.memo.trim():'';
       if(memo){body.textContent=memo;body.style.color='var(--text)';body.style.fontStyle=''}
@@ -11024,18 +11030,18 @@ function buildShotPmMemoPane(container,shot,root){
      全て debounce 300ms。パネルが DOM から外れたら自動でリスナー解除。 */
   const scroll=document.getElementById('scroll')||document.body;
   let _timer=0;
-  const kick=()=>{clearTimeout(_timer);_timer=setTimeout(refresh,300)};
+  const kick=(why)=>{clearTimeout(_timer);_timer=setTimeout(()=>refresh(why),300)};
   const onAct=()=>{
     if(!document.body.contains(wrap)){
       scroll.removeEventListener('pointerdown',onAct);
       scroll.removeEventListener('keydown',onAct);
       return;
     }
-    kick();
+    kick('act');
   };
   const onVis=()=>{
     if(!document.body.contains(wrap)){document.removeEventListener('visibilitychange',onVis);return}
-    if(document.visibilityState==='visible')kick();
+    if(document.visibilityState==='visible')kick('vis');
   };
   scroll.addEventListener('pointerdown',onAct);
   scroll.addEventListener('keydown',onAct);
