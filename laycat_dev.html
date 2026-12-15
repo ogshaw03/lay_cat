@@ -4443,11 +4443,42 @@ async function _shotSaveBackup(pid,sid){
      手動リネーム／コピーすれば直前の状態に戻せる。ベストエフォート（失敗しても save 本体は続行）。 */
   if(storage._backend(pid)==='r2')return; /* R2 には退避先が無い（以前は読むだけ読んで何もしていなかった） */
   try{
-    const existing=await storage.loadShot(pid,sid);
-    if(!existing)return;
     const ph=await storage.projRoot(pid);if(!ph)return;
-    await storage._write(()=>storage._subdir('shots/backup',ph,true),sid+'.bak.json',JSON.stringify(existing,null,2));
+    /* 中身を読み解かずに、ファイルの文字列をそのまま写す。以前は読み解いた（復号した）中身を書いていたため、
+       パスワード付きプロジェクトでもバックアップだけが平文で残っていた（2026-12-16 修正） */
+    let txt=null;
+    try{const d=await ph.getDirectoryHandle('shots');txt=await (await (await d.getFileHandle(sid+'.json')).getFile()).text()}catch(_){return}
+    if(!String(txt||'').trim())return;
+    let ok=false;try{JSON.parse(txt);ok=true}catch(_){ok=!!storage._tryRecoverJSON(txt)}
+    if(!ok)return; /* 壊れたファイルで、前のバックアップを上書きしない */
+    await storage._write(()=>storage._subdir('shots/backup',ph,true),sid+'.bak.json',txt);
   }catch(_){}
+}
+/* パスワード付きプロジェクトに平文で残っているバックアップ（shots/backup/*.bak.json）を、今の鍵で暗号化して書き直す。
+   以前の版・古い版（beta v0.6.0 以前）が平文で書いたもの。中身は同じで、暗号化するだけ。
+   【書き込み境界】このプロジェクトの shots/backup/ の、平文のファイルだけ。NAS のみ（R2 にはバックアップが無い）。 */
+async function _encryptPlainBackups(pid){
+  if(storage._backend(pid)==='r2'||!projectIsEncrypted(pid)||!projKey(pid)||_rekeyBusy.has(pid))return 0;
+  const ph=await storage.projRoot(pid);if(!ph)return 0;
+  let dir=null;try{dir=await storage._subdir('shots/backup',ph,false)}catch(_){return 0}
+  let n=0;
+  try{
+    for await(const [name,h] of dir.entries()){
+      if(h.kind!=='file'||!/\.bak\.json$/i.test(name))continue;
+      if(!projKey(pid)||_rekeyBusy.has(pid))break;
+      try{
+        const txt=await (await h.getFile()).text();
+        let j=null;try{j=JSON.parse(txt)}catch(_){continue}
+        if(!j||typeof j!=='object'||j.enc)continue;
+        const env=await encryptShot(pid,j);if(!env)break;
+        if(j._rev!=null)env._rev=j._rev;
+        const again=await (await (await dir.getFileHandle(name)).getFile()).text();if(again!==txt)continue; /* 読んでいる間に書き換わった */
+        await storage._write(()=>dir,name,JSON.stringify(env,null,2));n++;
+      }catch(_){}
+    }
+  }catch(_){}
+  if(n){try{console.info('[laycat] 平文のバックアップを暗号化しました',{pid,files:n})}catch(_){}}
+  return n;
 }
 /* 【保存の通信中にした操作が残らない問題の修正・v.2026.12.14.002】
    以前は、保存が終わった時点の画面の内容を「保存済み」として記録していたため、読み書きの通信中（R2 で 0.3〜1 秒）に
@@ -5351,7 +5382,7 @@ const PROJ_BADGE={active:{label:'進行中',color:'#5a9bff'},done:{label:'完了
 function projBadge(root){const ov=root&&root.statusOverride;if(ov==='active'||ov==='done')return PROJ_BADGE[ov];return projectDone(root)?PROJ_BADGE.done:PROJ_BADGE.active;}
 
 /* アプリのバージョン（更新確認用。更新のたびにここを上げる） */
-const APP_VERSION='2026.12.16.003';
+const APP_VERSION='2026.12.16.004';
 /* mannequin_3d.html は dev/beta 共有ファイル。APP_VERSION と独立にキャッシュ破棄したい
    （beta のバージョンを据え置いたまま mannequin だけ更新するケース）。
    mannequin_3d.html を触るたびに末尾を +1 してキャッシュを破棄する。 */
@@ -15881,12 +15912,13 @@ function openRename(node){
         if(projThumbUrlTmp){try{URL.revokeObjectURL(projThumbUrlTmp)}catch(_){}}
       }
       await persist();closeModal();render();resolveThumbs();
+      if(!_rekeyReq&&!node.parentId&&node.enc&&projKey(node.id))_encryptPlainBackups(node.id).catch(()=>{}); /* 初めてパスワードを設定したとき */
       if(_rekeyReq){
         const r=await rekeyProject(node.id,_rekeyReq.pw);
         const why={locked:'プロジェクトが開かれていません',busy:'作り直しの最中です',unsaved:'保存できていない変更があります。保存できてからもう一度お試しください',
           list:'ファイルの一覧を読めませんでした',skeleton:'設定ファイルを読めませんでした',read:'読めないファイルがあります',decrypt:'今のパスワードで開けないファイルがあります',
           'pending-mismatch':'前回途中で止まったときと同じ新しいパスワードを入力してください'}[r.reason];
-        if(r.ok){if(_rekeyReq.pw)markUnlocked(node.id);else unlockedSet().delete(node.id);toast(_rekeyReq.pw?'パスワードを変更しました（'+r.done+' 件のファイルを作り直しました）':'パスワードを解除しました（'+r.done+' 件のファイルを平文に戻しました）',6000)}
+        if(r.ok){if(_rekeyReq.pw){markUnlocked(node.id);_encryptPlainBackups(node.id).catch(()=>{})}else unlockedSet().delete(node.id);toast(_rekeyReq.pw?'パスワードを変更しました（'+r.done+' 件のファイルを作り直しました）':'パスワードを解除しました（'+r.done+' 件のファイルを平文に戻しました）',6000)}
         else if(r.reason==='write'||r.reason==='write-skeleton')toast('パスワードの変更が途中で止まりました（'+r.done+' / '+r.total+'）。今までのパスワードのまま使えます。同じ新しいパスワードでもう一度保存すると、続きから行います',12000);
         else toast('パスワードを変更できませんでした：'+(why||r.reason)+'（ファイルは変わっていません）',10000);
         render();resolveThumbs();
@@ -17075,6 +17107,7 @@ function renderProjectLock(s,root){
         try{const rls=await storage.loadReels(root.id);if(Array.isArray(rls)){for(const r of rls)if(!DB.reels.some(x=>x.id===r.id))DB.reels.push(r);_saveCache.reels[root.id]=JSON.stringify((DB.reels||[]).filter(r=>(r.projectId||reelProjectId(r))===root.id))}}catch(_){}
         markUnlocked(root.id);render();resolveThumbs();
         if(_saltMiss.has(root.id))setTimeout(()=>_resumeRekeyPrompt(root.id),300);
+        else setTimeout(()=>{_encryptPlainBackups(root.id).catch(()=>{})},1500);
       }else if(await verifyPass(root,inp.value)){
         /* 旧・ハッシュゲート方式：解錠時に暗号化方式へ移行（次回保存から暗号化される） */
         if(hasSubtle()){try{root.passSalt=root.passSalt||genSalt();(state._projKeys=state._projKeys||{})[root.id]=await deriveKey(inp.value,root.passSalt);root.enc=1;delete root.passHash;}catch(_){}}
