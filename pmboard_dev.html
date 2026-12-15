@@ -764,7 +764,7 @@ a{color:var(--accent);text-decoration:none;cursor:pointer}
 /* pmboard 版管理（LayCAT 本体と同じ運用）
    Dev（`pmboard_dev.html`）：日付ベース `YYYY.MM.DD.NNN` — dev コミットごとに +1
    Beta（`pmboard.html`）：`pmboard vX.Y.Z` — Beta 反映時のみ更新 */
-const APP_VERSION='2026.12.16.001';
+const APP_VERSION='2026.12.16.002';
 /* v.082：デモモード（?demo=1） — LayCAT と同じ URL パラメータで PMB も試用可能に。
    ?tab=<X> で初期タブ（gantt / efforts / reference 等）に遷移。 */
 const DEMO_MODE = (()=>{try{return new URLSearchParams(location.search).get('demo')==='1'}catch(_){return false}})();
@@ -1012,11 +1012,19 @@ const storage = {
     _approved(u){
       try{
         const x=new URL(u);
-        if(/^(127\.0\.0\.1|localhost)$/.test(x.hostname))return true;
+        /* 手元の開発環境（127.0.0.1／localhost）は、このページ自体を手元で開いているときだけ（本番のページから利用者の PC へ鍵を送らない） */
+        if(/^(127\.0\.0\.1|localhost)$/.test(x.hostname))return /^(127\.0\.0\.1|localhost)$/.test(location.hostname);
         if(x.protocol!=='https:')return false;
         return [this._default,...this._APPROVED].some(a=>{try{return !!a&&new URL(a).origin===x.origin}catch(_){return false}});
       }catch(_){return false}
     },
+    _keyOk(key){
+      const k=String(key||'');
+      /* 各要素に / \ ? # % と制御文字を含まない。. と .. は不可（それ以外の文字、空白や日本語の名前はそのまま使える） */
+      if(!/^projects\/[A-Za-z0-9_-]+\/(?:[^/\\?#%\x00-\x1f]+\/)*(?:[^/\\?#%\x00-\x1f]+)?$/.test(k))return false;
+      return !k.split('/').some(x=>x==='.'||x==='..');
+    },
+    _cap:'', /* Worker が対応している機能（x-laycat-cap。'inm'＝無いときだけ作る保存） */
     _blockedShown:new Set(),
     _blockedNotice(tid,url){
       if(this._blockedShown.has(tid))return;this._blockedShown.add(tid);
@@ -1067,9 +1075,12 @@ const storage = {
       let custom = null;
       try{
         if(window.__laynaFB && typeof window.__laynaFB.getTenantR2Endpoint === 'function'){
-          custom = await window.__laynaFB.getTenantR2Endpoint(tid).catch(()=>null);
+          custom = await window.__laynaFB.getTenantR2Endpoint(tid).catch(()=>undefined);
         }
-      }catch(_){}
+      }catch(_){custom=undefined}
+      /* 読めなかった（undefined）ときは、運営の R2 に切り替えず失敗にする（覚えない）。以前は「未設定」と同じ扱いで、
+         その会社のデータを運営の R2 に書くことがあった */
+      if(custom===undefined)return {ep:null, mode:'error', at:0};
       const normalized = custom ? this._norm(custom) : null;
       /* 承認していない保存先には鍵を送らない（運営の R2 にも切り替えない。その会社のデータは向こうにあるため） */
       const resolved = (normalized && !this._approved(normalized)) ? {ep:null, mode:'blocked', url:normalized, at:Date.now()} : {
@@ -1084,7 +1095,11 @@ const storage = {
       const pid = opts && opts.pid;
       const tid = this._resolveTid(pid, opts&&opts.tid);
       if(!tid) throw new Error('tid-unresolved pid='+pid);
+      /* キー（projects/<pid>/<path>）と tid を検証する。ID や資料の名前は共有データから来るので、../ や ? を混ぜて
+         別のファイル（名簿・全削除の URL・別プロジェクト）を指せないようにする */
+      if(!/^[A-Za-z0-9_-]+$/.test(String(tid))||!this._keyOk(key))throw new Error('invalid-key');
       const {ep, mode, url:_bu} = await this._endpointForTid(tid);
+      if(mode === 'error')throw new Error('endpoint-unavailable tid='+tid);
       if(mode === 'blocked'){this._blockedNotice(tid,_bu);throw new Error('endpoint-not-approved tid='+tid)}
       if(mode === 'customer'){
         if(op === 'object') return ep + '/api/r2/' + key;
@@ -1097,21 +1112,50 @@ const storage = {
       }
       throw new Error('_urlFor: unknown op='+op);
     },
-    async _fetchUrl(method,url,body,contentType){
+    async _fetchUrl(method,url,body,contentType,extra){
       const tok=await this._token();if(!tok)throw new Error('未ログイン（R2 認証に必要）');
-      const headers={authorization:'Bearer '+tok};
+      const headers=Object.assign({authorization:'Bearer '+tok},extra||{});
       if(body!=null&&contentType)headers['x-laycat-content-type']=contentType;
-      return await fetch(url,{method,headers,body});
+      const r=await fetch(url,{method,headers,body});
+      try{const c=r.headers.get('x-laycat-cap');if(c)this._cap=c}catch(_){}
+      return r;
+    },
+    /* 条件付き保存。etag（読んだときの値）があれば、その後に他の人が書いていたら書かずに 'conflict'。
+       etag が無く create のときは、まだ無いときだけ作る（Worker が対応しているときだけ。古い Worker では従来どおり） */
+    async putJsonCond(key,obj,cond,opts){
+      try{
+        const url=await this._urlFor('object',key,opts);
+        const h=(cond&&cond.etag)?{'if-match':cond.etag}:((cond&&cond.create&&/\binm\b/.test(this._cap))?{'if-none-match':'*'}:null);
+        const r=await this._fetchUrl('PUT',url,JSON.stringify(obj,null,2),'application/json',h);
+        if(r.status===412)return 'conflict';
+        return r.ok;
+      }catch(_){return false}
+    },
+    /* 一覧（名前・大きさ・更新時刻）。1,000 件を超えても続きを取る。{ok, objects:[{key,size,uploaded}]} */
+    async listMetaEx(prefix,opts){
+      const out=[];let cursor=null;
+      try{
+        const base=await this._urlFor('list',prefix,opts);
+        for(let i=0;i<50;i++){
+          const r=await this._fetchUrl('GET',base+(cursor?'?cursor='+encodeURIComponent(cursor):''));
+          if(!r.ok)return {ok:false,objects:[]};
+          const j=await r.json();
+          for(const o of ((j&&j.objects)||[]))if(o&&o.key)out.push({key:String(o.key).replace(/^tenants\/[^/]+\//,''),size:Number(o.size)||0,uploaded:String(o.uploaded||'')});
+          if(!j||!j.truncated||!j.cursor)return {ok:true,objects:out};
+          cursor=j.cursor;
+        }
+        return {ok:true,objects:out};
+      }catch(_){return {ok:false,objects:[]}}
     },
     async getJson(key,opts){try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('GET',url);if(!r.ok)return null;return await r.json()}catch(_){return null}},
     /* 「無い（404）」と「読めなかった（通信・権限・JSON 破損）」を区別して返す：{ok, missing, data} */
-    async getJsonEx(key,opts){try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('GET',url);if(r.status===404)return {ok:true,missing:true,data:null};if(!r.ok)return {ok:false};return {ok:true,missing:false,data:await r.json()}}catch(_){return {ok:false}}},
+    async getJsonEx(key,opts){try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('GET',url);if(r.status===404)return {ok:true,missing:true,data:null};if(!r.ok)return {ok:false};return {ok:true,missing:false,data:await r.json(),etag:r.headers.get('etag')||null}}catch(_){return {ok:false}}},
     async putJson(key,obj,opts){return this.put(key,JSON.stringify(obj,null,2),'application/json',opts)},
     async put(key,body,contentType,opts){try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('PUT',url,body,contentType||'application/octet-stream');return r.ok}catch(_){return false}},
     async del(key,opts){try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('DELETE',url);return r.ok||r.status===404}catch(_){return false}},
     async getBlob(key,opts){try{const url=await this._urlFor('object',key,opts);const r=await this._fetchUrl('GET',url);if(!r.ok)return null;return await r.blob()}catch(_){return null}},
     /* prefix 配下の key 一覧を返す。資料タブで reference/items/ 下を列挙する用途。 */
-    async listByPrefix(prefix,opts){try{const url=await this._urlFor('list',prefix,opts);const r=await this._fetchUrl('GET',url);if(!r.ok)return [];const j=await r.json();return Array.isArray(j&&j.objects)?j.objects.map(o=>o.key):[]}catch(_){return []}},
+    async listByPrefix(prefix,opts){const m=await this.listMetaEx(prefix,opts);return m.objects.map(o=>o.key)}, /* 1,000 件を超えても続きまで取る（以前は最初の 1,000 件だけだった） */
     /* ping：接続中のプロジェクトの tid に対応した endpoint の /api/r2/mine が 200 を返せば OK。
        v.081：顧客 Worker 対応のため、tid 解決してから endpoint を決める。 */
     async ping(){try{
@@ -1123,6 +1167,7 @@ const storage = {
         const tid = this._resolveTid(pid);
         if(tid){
           const resolved = await this._endpointForTid(tid);
+          if(resolved.mode==='blocked')return 'blocked';
           ep = resolved.ep;
         }
       }
@@ -1401,6 +1446,9 @@ const storage = {
         return {ok:false, err:'テナント ID を解決できませんでした。LayCAT 本体で一度プロジェクトを開いてから再読み込みしてください（tid サイドキャッシュが埋まります）。'};
       }
       const ok = await this._r2.ping();
+      if(ok==='blocked'){
+        return {ok:false, err:'この会社の保存先は、運営の承認がまだのため接続しません。運営にお問い合わせください。'};
+      }
       if(!ok){
         return {ok:false, err:'R2 Worker 認証に失敗しました（403/401）。アクセス権または Firebase ログインを確認してください。'};
       }
@@ -1430,6 +1478,7 @@ const storage = {
     return false;
   },
   async readJson(path){
+    if(!this._pathOk(path)){console.warn('[pmboard] 不正なパス',path);return null}
     if(this.backend==='demo'){
       /* v.082：デモモード — _demoFiles から返す */
       const v = this._demoFiles && this._demoFiles.get(path);
@@ -1451,7 +1500,10 @@ const storage = {
   },
   /* readJson の区別版：{ok:true, missing:true}＝ファイル無し／{ok:true, data}＝読めた／{ok:false}＝読めなかった。
      読めなかった時に「無い」とみなして上書きすると既存の内容（status の履歴など）を消してしまうので、書き込み前の読み込みに使う。 */
+  /* 相対パスの検証（各要素に / \ ? # % と制御文字を含まない。. や .. は不可）。ID や資料の名前は共有データから来るため */
+  _pathOk(path){const p=String(path||'');return /^(?:[^/\\?#%\x00-\x1f]+\/)*[^/\\?#%\x00-\x1f]+\/?$/.test(p)&&!p.split('/').some(x=>x==='.'||x==='..')},
   async readJsonEx(path){
+    if(!this._pathOk(path)){console.warn('[pmboard] 不正なパス',path);return {ok:false}}
     if(this.backend==='demo'){
       const v = this._demoFiles && this._demoFiles.get(path);
       return v ? {ok:true, missing:false, data:JSON.parse(JSON.stringify(v))} : {ok:true, missing:true, data:null};
@@ -1470,7 +1522,14 @@ const storage = {
       return {ok:false};
     }
   },
+  /* 条件付き保存（R2 のみ。cond={etag} または {create}）。NAS は従来どおり */
+  async writeJsonCond(path, data, cond){
+    if(!this._pathOk(path)){console.warn('[pmboard] 不正なパス',path);return false}
+    if(this.backend==='r2')return await this._r2.putJsonCond('projects/'+this.pid+'/'+path, data, cond, {pid:this.pid});
+    return await this.writeJson(path, data);
+  },
   async writeJson(path, data){
+    if(!this._pathOk(path)){console.warn('[pmboard] 不正なパス',path);return false}
     if(this.backend==='demo'){
       /* v.082：デモモードは書込 no-op（成功を返して UI 側を破綻させない） */
       return true;
@@ -1490,7 +1549,31 @@ const storage = {
       return true;
     }catch(e){console.warn('writeJson failed',path,e);return false;}
   },
+  /* R2：フォルダの JSON を、前回から変わった（大きさ・更新時刻が違う）ものだけ読む。以前は開くたび・1 時間ごとに全部読み直していた。
+     戻り値：{ok, map: Map(ファイル名→中身)}。ok:false＝一覧を読めなかった。NAS・デモは全部読む（通信がかからない） */
+  _dirCache:new Map(),
+  async readDirJson(dirName){
+    const map=new Map();
+    if(this.backend!=='r2'){
+      const names=await this.listDir(dirName);
+      await Promise.all(names.filter(n=>n.endsWith('.json')).map(async n=>{const f=await this.readJson(dirName+'/'+n);if(f)map.set(n,f)}));
+      return {ok:true,map};
+    }
+    const lm=await this._r2.listMetaEx('projects/'+this.pid+'/'+String(dirName).replace(/\/$/,'')+'/',{pid:this.pid});
+    if(!lm.ok)return {ok:false,map};
+    const ck=this.pid+'/'+dirName;const cache=this._dirCache.get(ck)||new Map();const next=new Map();
+    await Promise.all(lm.objects.map(async o=>{
+      const n=o.key.split('/').pop();if(!n.endsWith('.json'))return;
+      const sig=o.size+'|'+o.uploaded,c=cache.get(n);
+      if(c&&c.sig===sig){next.set(n,c);if(c.data)map.set(n,c.data);return}
+      const f=await this.readJson(dirName+'/'+n);
+      next.set(n,{sig,data:f});if(f)map.set(n,f);
+    }));
+    this._dirCache.set(ck,next);
+    return {ok:true,map};
+  },
   async listDir(dirName){
+    if(!this._pathOk(dirName)){console.warn('[pmboard] 不正なパス',dirName);return []}
     if(this.backend==='demo'){
       /* v.082：デモモード — _demoFiles のキーを prefix でフィルタして basename を返す */
       if(!this._demoFiles) return [];
@@ -1543,6 +1626,7 @@ const storage = {
      - resolveMediaUrl(path)：URL オブジェクトを返す（キャッシュ付き） */
   _urlCache: new Map(),
   async writeBlob(path, blob){
+    if(!this._pathOk(path)){console.warn('[pmboard] 不正なパス',path);return false}
     if(this.backend==='r2'){
       /* R2：バイナリ PUT。contentType は blob.type を使う（空なら octet-stream） */
       const ct = (blob && blob.type) || 'application/octet-stream';
@@ -1561,6 +1645,7 @@ const storage = {
     }catch(e){console.warn('writeBlob failed',path,e);return false;}
   },
   async removeFile(path){
+    if(!this._pathOk(path)){console.warn('[pmboard] 不正なパス',path);return false}
     if(this.backend==='r2'){
       return await this._r2.del('projects/'+this.pid+'/'+path, {pid:this.pid});
     }
@@ -1735,20 +1820,19 @@ async function loadProjectData(){
   };
   const shotSections = allNodes.filter(n=>isLegacyShot(n)||isSimpleShot(n));
 
-  /* shots/*.json を並列読み込み */
+  /* shots/*.json を並列読み込み（R2 は変わったものだけ読む） */
+  const _shotDir = storage.backend==='r2' ? await storage.readDirJson('shots') : null;
   const shotFiles = await Promise.all(shotSections.map(async s => {
-    const f = await storage.readJson(`shots/${s.id}.json`);
+    const f = (_shotDir&&_shotDir.ok) ? (_shotDir.map.get(s.id+'.json')||null) : await storage.readJson(`shots/${s.id}.json`);
     return {section:s, file:f};
   }));
 
-  /* status/*.json 全部読む */
-  const statusNames = await storage.listDir('status');
+  /* status/*.json 全部読む（R2 は変わったものだけ読む） */
+  const _stDir = await storage.readDirJson('status');
   const statusMap = {};
-  await Promise.all(statusNames.map(async name=>{
-    if(!name.endsWith('.json')) return;
-    const f = await storage.readJson(`status/${name}`);
-    if(f && f.shotId) statusMap[f.shotId] = f;
-  }));
+  for(const f of _stDir.map.values()){ if(f && f.shotId) statusMap[f.shotId] = f; }
+  DATA.statusLoadFailed = !_stDir.ok;
+  if(!_stDir.ok) console.warn('[pmboard] status/ の一覧を読めませんでした（表示が古い可能性があります）');
   /* R2：status/ のファイルがまだ無いショットは、骨格（laycat.project.json）に控えてあるステータスを使う。
      LayCAT 本体が R2 でも status/ に書くようになる前（2026-12-14 より前）に付けたステータスを表示するため。
      履歴は無いので実績バー・工数には出ない（次に変更したときから status/ に記録される）。表示用のみで、書き込みはしない。 */
@@ -1756,26 +1840,13 @@ async function loadProjectData(){
     for(const n of allNodes){ if(n && n.id && n.status && !statusMap[n.id]) statusMap[n.id] = {v:1, shotId:n.id, status:n.status, history:[]}; }
   }
 
-  /* schedule/*.json 全部読む */
-  const scheduleNames = await storage.listDir('schedule');
+  /* schedule/*.json 全部読む（R2 は変わったものだけ読む） */
   const scheduleMap = {};
-  await Promise.all(scheduleNames.map(async name=>{
-    if(!name.endsWith('.json')) return;
-    const f = await storage.readJson(`schedule/${name}`);
-    if(f && f.shotId) scheduleMap[f.shotId] = f;
-  }));
+  for(const f of (await storage.readDirJson('schedule')).map.values()){ if(f && f.shotId) scheduleMap[f.shotId] = f; }
 
   /* v.026：notes/*.json（ショットごとのメモ）を読み込む。SHOT 列のメモ表示に使う。 */
-  let notesNames = [];
-  try{ notesNames = await storage.listDir('notes'); }catch(_){}
   const notesMap = {};
-  await Promise.all((notesNames||[]).map(async name=>{
-    if(!name.endsWith('.json')) return;
-    try{
-      const f = await storage.readJson(`notes/${name}`);
-      if(f && f.shotId) notesMap[f.shotId] = f;
-    }catch(_){}
-  }));
+  try{ for(const f of (await storage.readDirJson('notes')).map.values()){ if(f && f.shotId) notesMap[f.shotId] = f; } }catch(_){}
 
   const shots = [];
   for(const {section, file} of shotFiles){
@@ -2038,7 +2109,10 @@ async function loadCustomSchedules(){
    前回読み込み時からの自分の変更だけを当てる（以前は手元の配列で丸ごと上書きしていた）。 */
 async function saveCustomSchedules(){
   const local = _custToFile(DATA.customSchedules);
-  let remote = null; try{ remote = await storage.readJson('pmboard/customSchedules.json'); }catch(_){ remote = null; }
+  /* 読めなかったときは書かない（以前は手元の配列で丸ごと上書きしていた） */
+  const _rd = await storage.readJsonEx('pmboard/customSchedules.json');
+  if(!_rd.ok){ alert('カスタム予定を読み込めなかったため保存しませんでした。接続を確認して再度お試しください。'); return false; }
+  const remote = _rd.data;
   let schedules = local;
   if(remote && Array.isArray(remote.schedules) && Array.isArray(DATA._custBase)){
     schedules = _pmMergeById(DATA._custBase, local, remote.schedules, (b,l,r)=>({
@@ -2070,7 +2144,10 @@ async function saveShotSchedule(shot, changed){
     plannedEnd: st.plannedEnd ? isoDate(st.plannedEnd) : null,
   });
   const changedIds = new Set((Array.isArray(changed)&&changed.length?changed:shot.stages).map(st=>st.reviewNode.id));
-  const existing = await storage.readJson(`schedule/${shot.sectionNode.id}.json`);
+  /* 読めなかった（通信・権限・JSON 破損）ときは書かない。以前は「無い」とみなして、他の工程の予定を手元の値で上書きしていた */
+  const _rd = await storage.readJsonEx(`schedule/${shot.sectionNode.id}.json`);
+  if(!_rd.ok){ alert('予定を読み込めなかったため保存しませんでした。接続を確認して再度お試しください。'); return false; }
+  const existing = _rd.data;
   let stages;
   if(existing && Array.isArray(existing.stages)){
     const byId = new Map(existing.stages.filter(x=>x&&x.stageId).map(x=>[x.stageId, x]));
@@ -2761,7 +2838,10 @@ function drawGanttMilestones(wrapper){
    ディスクが読めない（未作成・失敗）ときは手元の一覧を基準にする。 */
 async function _pmSaveMilestones(op){
   try{
-    let remote=null;try{remote=await storage.readJson('milestones.json')}catch(_){remote=null}
+    /* 読めなかったときは書かない（以前は手元の一覧で丸ごと上書きしていた）。無い（未作成）ときは手元の一覧を基準にする */
+    const _rd=await storage.readJsonEx('milestones.json');
+    if(!_rd.ok){alert('マイルストーンを読み込めなかったため保存しませんでした。接続を確認して再度お試しください。');return false}
+    const remote=_rd.data;
     let items=(remote&&Array.isArray(remote.items))?remote.items.slice():(Array.isArray(DATA.milestones)?DATA.milestones.slice():[]);
     if(op&&op.upsert){const i=items.findIndex(x=>x&&x.id===op.upsert.id);if(i>=0)items[i]=op.upsert;else items.push(op.upsert)}
     if(op&&op.remove){items=items.filter(x=>x&&x.id!==op.remove)}
@@ -3090,22 +3170,30 @@ async function applyStatusChange(item){
   const sid = shot.sectionNode.id;
   let _prevForHist = prev;
   try{
-    /* 読めなかった（通信・権限・JSON 破損）ときは書かない。以前は「ファイル無し」とみなして
-       history=[]・_rev=1 で上書きし、既存の履歴（実績バー・工数・本体の履歴表示の元データ）を消していた。 */
-    const rd = await storage.readJsonEx(`status/${sid}.json`);
-    if(!rd.ok){ alert('ステータスを読み込めなかったため変更を保存しませんでした。接続を確認して再度お試しください。'); closeStatusMenu(); return; }
-    const existing = rd.data;
-    /* 変更前の値はディスク側を正とする（LayCAT 本体で変わっていた場合に履歴の from がずれないように） */
-    if(existing) _prevForHist = (existing.status==null||existing.status==='') ? null : existing.status;
-    if(_prevForHist === newStatus){ shot.shotStatus = newStatus; closeStatusMenu(); buildGantt(); updateSidebar(); return; }
-    const nowTs = new Date().toISOString();
-    const me = _pmCurrentUserEmailSafe() || null;
-    const history = Array.isArray(existing && existing.history) ? existing.history.slice() : [];
-    history.push({ts:nowTs, by:me, from:_prevForHist, to:newStatus, source:'pmboard'});
-    const rev = ((existing && existing._rev)|0) + 1;
-    const file = {v:1, shotId:sid, status:newStatus, updatedAt:nowTs, updatedBy:me, source:'pmboard', history, _rev:rev};
-    const ok = await storage.writeJson(`status/${sid}.json`, file);
-    if(ok===false){ alert('ステータスを保存できませんでした。接続を確認して再度お試しください。'); closeStatusMenu(); return; }
+    /* R2：読んでから書くまでの間に LayCAT や他の PM が書いていたら（'conflict'）、読み直してやり直す
+       （以前は条件なしで書き、相手の変更と履歴を消すことがあった）。NAS は従来どおり */
+    for(let _try=0;;_try++){
+      /* 読めなかった（通信・権限・JSON 破損）ときは書かない。以前は「ファイル無し」とみなして
+         history=[]・_rev=1 で上書きし、既存の履歴（実績バー・工数・本体の履歴表示の元データ）を消していた。 */
+      const rd = await storage.readJsonEx(`status/${sid}.json`);
+      if(!rd.ok){ alert('ステータスを読み込めなかったため変更を保存しませんでした。接続を確認して再度お試しください。'); closeStatusMenu(); return; }
+      const existing = rd.data;
+      /* パスワード付きプロジェクトの暗号化されたステータスは、PM Board では読めないので上書きしない（以前は平文で上書きし、履歴を消していた） */
+      if(existing && existing.enc){ alert('このプロジェクトはパスワードで保護されているため、PM Board からはステータスを変更できません。LayCAT で変更してください。'); closeStatusMenu(); return; }
+      /* 変更前の値はディスク側を正とする（LayCAT 本体で変わっていた場合に履歴の from がずれないように） */
+      _prevForHist = existing ? ((existing.status==null||existing.status==='') ? null : existing.status) : prev;
+      if(_prevForHist === newStatus){ shot.shotStatus = newStatus; closeStatusMenu(); buildGantt(); updateSidebar(); return; }
+      const nowTs = new Date().toISOString();
+      const me = _pmCurrentUserEmailSafe() || null;
+      const history = Array.isArray(existing && existing.history) ? existing.history.slice() : [];
+      history.push({ts:nowTs, by:me, from:_prevForHist, to:newStatus, source:'pmboard'});
+      const rev = ((existing && existing._rev)|0) + 1;
+      const file = {v:1, shotId:sid, status:newStatus, updatedAt:nowTs, updatedBy:me, source:'pmboard', history, _rev:rev};
+      const ok = await storage.writeJsonCond(`status/${sid}.json`, file, {etag:rd.etag||null, create:!existing});
+      if(ok==='conflict' && _try<4) continue;
+      if(ok===false || ok==='conflict'){ alert('ステータスを保存できませんでした。接続を確認して再度お試しください。'); closeStatusMenu(); return; }
+      break;
+    }
   }catch(e){ console.warn('[pmboard] status write failed', e); alert('ステータスを保存できませんでした：'+(e&&e.message||e)); closeStatusMenu(); return; }
   /* メモリ側も更新（shot 単位の値のみ。stage 単位は残置＝旧ファイルとの整合のため。） */
   const projStatuses = (DATA.project && DATA.project.statuses) || [];
@@ -6266,16 +6354,21 @@ updateFolderUI();
    時計が進んでも表示が古くならないよう定期的に再読み込み＆再描画する。 */
 function updateLastUpdatedLabel(){
   const el = document.getElementById('lastUpdated');
-  if(el) el.textContent = '最終更新 ' + fmtJstDateTime(new Date()) + '（JST）';
+  if(el) el.textContent = '最終更新 ' + fmtJstDateTime(new Date()) + '（JST）' + (DATA.statusLoadFailed?'・ステータスの一覧を読めませんでした（表示が古い可能性があります）':'');
 }
-async function hourlyRefresh(){
+let _pmRefreshPending=false;
+async function hourlyRefresh(e){
   if(!storage.pid) return;
+  /* 裏のタブでは読み直さない（R2 は読むたびに通信がかかる）。表に戻ったときに 1 回だけ読む。ボタンからは常に読む */
+  if(!e && document.hidden){ _pmRefreshPending=true; return; }
+  _pmRefreshPending=false;
   /* folder は dirHandle 必須、R2 は backend='r2' が立っていれば OK */
   if(storage.backend==='folder' && !storage.dirHandle) return;
   try{ await loadAndRender(); updateLastUpdatedLabel(); }catch(e){ console.warn('hourly refresh failed', e); }
 }
 document.getElementById('refreshBtn').addEventListener('click', hourlyRefresh);
-setInterval(hourlyRefresh, 60*60*1000);
+setInterval(()=>hourlyRefresh(), 60*60*1000);
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden && _pmRefreshPending) hourlyRefresh(); });
 updateLastUpdatedLabel();
 
 /* v.064：ホームボタン */
